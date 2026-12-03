@@ -1,0 +1,838 @@
+/*
+ * XboxPS3 - dashboard GCM/RSX (Fase 0)
+ * Interfaz limpia inspirada en el dashboard de xbased:
+ *   Dashboard / Games / Memory / Settings / Online / About
+ *
+ * No contiene ningun nucleo de emulacion: el core Xbox se anadira en la
+ * Fase 1. La salida de emergencia es START + SELECT en cualquier pantalla.
+ */
+#include <cstdio>
+#include <cstdlib>
+#include <cstdint>
+#include <cstring>
+#include <cstdarg>
+#include <cmath>
+#include <ctime>
+#include <malloc.h>
+#include <unistd.h>
+#include <dirent.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <sys/systime.h>
+#include <sysutil/sysutil.h>
+#include <sysutil/video.h>
+#include <io/pad.h>
+#include <rsx/rsx.h>
+#include <rsx/gcm_sys.h>
+
+#include "ps3_log.h"
+
+#ifndef PKG_BUILD_STAMP
+#define PKG_BUILD_STAMP "v0.1 (dev)"
+#endif
+#ifndef PKG_FILE_NAME
+#define PKG_FILE_NAME "XboxPS3_v0.1.pkg"
+#endif
+
+/* ============================================================
+ * CONSTANTES Y TEMA XBOX
+ * ============================================================ */
+static const int FB_W = 1280, FB_H = 720, FB_PITCH = 1280;
+
+#define COL_BG      0xFF07100A   /* fondo casi negro con tinte verde */
+#define COL_BG2     0xFF0C1A0D
+#define COL_PANEL   0xFF122412
+#define COL_PANEL2  0xFF173017
+#define COL_BORDER  0xFF2C5A2C
+#define COL_GREEN   0xFF107C10   /* verde Xbox clasico */
+#define COL_LIME    0xFF8DC63F   /* verde Xbox 360 */
+#define COL_TEXT    0xFFE9F5E9
+#define COL_DIM     0xFF9DB89D
+#define COL_MUTED   0xFF6E876E
+#define COL_GOLD    0xFFFFD24A
+#define COL_RED     0xFFFF4B5C
+#define COL_CYAN    0xFF5BD6E8
+
+/* ============================================================
+ * FUENTE BITMAP 5x7 (copia EXACTA de SaturnPS3 indices 0-39, que funciona en BE)
+ * 0-9: digitos, 10-35: A-Z, 36: ':', 37: '-', 38: '+', 39: espacio/default
+ * añadidos 40-45: '/', '.', '_', '(', ')', '='
+ * ============================================================ */
+static const uint8_t F57[46][5] = {
+    /* 0-9 */
+    {0x3E,0x51,0x49,0x45,0x3E},{0x00,0x42,0x7F,0x40,0x00},{0x42,0x61,0x51,0x49,0x46},{0x21,0x41,0x45,0x4B,0x31},{0x18,0x14,0x12,0x7F,0x10},
+    {0x27,0x45,0x45,0x45,0x39},{0x3C,0x4A,0x49,0x49,0x30},{0x01,0x71,0x09,0x05,0x03},{0x36,0x49,0x49,0x49,0x36},{0x06,0x49,0x49,0x29,0x1E},
+    /* A-P (10-25) */
+    {0x7E,0x11,0x11,0x11,0x7E},{0x7F,0x49,0x49,0x49,0x36},{0x3E,0x41,0x41,0x41,0x22},{0x7F,0x41,0x41,0x22,0x1C},{0x7F,0x49,0x49,0x49,0x41},
+    {0x7F,0x09,0x09,0x09,0x01},{0x3E,0x41,0x49,0x49,0x7A},{0x7F,0x08,0x08,0x08,0x7F},{0x00,0x41,0x7F,0x41,0x00},{0x20,0x40,0x41,0x3F,0x01},
+    {0x7F,0x08,0x14,0x22,0x41},{0x7F,0x40,0x40,0x40,0x40},{0x7F,0x02,0x0C,0x02,0x7F},{0x7F,0x04,0x08,0x10,0x7F},{0x3E,0x41,0x41,0x41,0x3E},
+    {0x7F,0x09,0x09,0x09,0x06},
+    /* Q-Z (26-35) */
+    {0x3E,0x41,0x51,0x21,0x5E},{0x7F,0x09,0x19,0x29,0x46},{0x46,0x49,0x49,0x49,0x31},{0x01,0x01,0x7F,0x01,0x01},{0x3F,0x40,0x40,0x40,0x3F},
+    {0x1F,0x20,0x40,0x20,0x1F},{0x3F,0x40,0x38,0x40,0x3F},{0x63,0x14,0x08,0x14,0x63},{0x07,0x08,0x70,0x08,0x07},{0x61,0x51,0x49,0x45,0x43},
+    /* 36 ':' (copia exacta Saturn) */ {0x00,0x36,0x36,0x00,0x00},
+    /* 37 '-' (copia exacta Saturn) */ {0x08,0x08,0x08,0x08,0x08},
+    /* 38 '+' (copia exacta Saturn) */ {0x08,0x1C,0x3E,0x1C,0x08},
+    /* 39 espacio/default (copia exacta Saturn) */ {0x00,0x00,0x00,0x00,0x00},
+    /* 40 '/' */ {0x20,0x10,0x08,0x04,0x02},
+    /* 41 '.' */ {0x00,0x60,0x60,0x00,0x00},
+    /* 42 '_' */ {0x40,0x40,0x40,0x40,0x40},
+    /* 43 '(' */ {0x00,0x1C,0x22,0x41,0x00},
+    /* 44 ')' */ {0x00,0x41,0x22,0x1C,0x00},
+    /* 45 '=' */ {0x14,0x14,0x14,0x14,0x14}
+};
+static int gi(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'Z') return 10 + c - 'A';
+    if (c >= 'a' && c <= 'z') return 10 + c - 'a';
+    if (c == ':') return 36;
+    if (c == '-') return 37;
+    if (c == '+') return 38;
+    if (c == '/') return 40;
+    if (c == '.') return 41;
+    if (c == '_') return 42;
+    if (c == '(') return 43;
+    if (c == ')') return 44;
+    if (c == '=') return 45;
+    return 39;
+}
+
+static void rect(uint32_t *fb, int x, int y, int w, int h, uint32_t col) {
+    if (w <= 0 || h <= 0) return;
+    int x0 = x < 0 ? 0 : x;
+    int y0 = y < 0 ? 0 : y;
+    int x1 = x + w > FB_W ? FB_W : x + w;
+    int y1 = y + h > FB_H ? FB_H : y + h;
+    for (int j = y0; j < y1; j++) {
+        uint32_t *row = fb + j * FB_PITCH;
+        for (int i = x0; i < x1; i++) row[i] = col;
+    }
+}
+
+static void txt(uint32_t *fb, uint32_t col, int x, int y, int s, const char *t) {
+    for (int i = 0; t[i]; i++) {
+        int g = gi(t[i]);
+        for (int c = 0; c < 5; c++) for (int w = 0; w < 7; w++)
+            if (F57[g][c] & (1 << w))
+                rect(fb, x + (i * 6 + c) * s, y + w * s, s, s, col);
+    }
+}
+
+static int text_width(const char *t, int s) {
+    return (int)strlen(t) * 6 * s;
+}
+
+static void txt_center(uint32_t *fb, uint32_t col, int cx, int y, int s, const char *t) {
+    txt(fb, col, cx - text_width(t, s) / 2, y, s, t);
+}
+
+static void txtf(uint32_t *fb, uint32_t col, int x, int y, int s, const char *fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    txt(fb, col, x, y, s, buf);
+}
+
+static void line(uint32_t *fb, int x0, int y0, int x1, int y1, int t, uint32_t col) {
+    int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+    int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+    int err = dx + dy;
+    for (;;) {
+        rect(fb, x0 - t / 2, y0 - t / 2, t, t, col);
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+}
+
+/* Logotipo de Xbox: esfera verde con la X recortada. Sustituye al corazon
+ * como indicador visual de que el dashboard sigue vivo. */
+static void xbox_logo(uint32_t *fb, int cx, int cy, int r,
+                      uint32_t sph, uint32_t hi, uint32_t bg) {
+    for (int dy = -r; dy <= r; dy++) {
+        int dx = (int)(sqrtf((float)(r * r - dy * dy)));
+        uint32_t col = (dy < -r / 3) ? hi : sph;
+        rect(fb, cx - dx, cy + dy, dx * 2 + 1, 1, col);
+    }
+    int t = r / 3;
+    if (t < 2) t = 2;
+    int d = (r * 7) / 10;
+    line(fb, cx - d, cy - d, cx + d, cy + d, t, bg);
+    line(fb, cx - d, cy + d, cx + d, cy - d, t, bg);
+}
+
+static void panel(uint32_t *fb, int x, int y, int w, int h, uint32_t fill, uint32_t border) {
+    rect(fb, x, y, w, h, border);
+    rect(fb, x + 2, y + 2, w - 4, h - 4, fill);
+}
+
+/* ============================================================
+ * ESTADO
+ * ============================================================ */
+struct Game {
+    char name[96];
+    char path[384];
+    char kind[8];
+    unsigned long long size;
+};
+
+static Game g_games[128];
+static int g_ngames = 0;
+static int g_gamesel = 0;
+static int g_tab = 0;          /* 0 Dashboard, 1 Games, 2 Memory, 3 Settings, 4 Online, 5 About */
+static bool g_detail = false;
+static int g_settingsel = 0;
+static bool g_show_fps = true;
+static bool g_vsync = true;
+static char g_toast[160] = {0};
+static time_t g_toast_until = 0;
+
+static const char *TABS[6] = {"DASHBOARD", "GAMES", "MEMORY", "SETTINGS", "ONLINE", "ABOUT"};
+
+/* Ajustes: sub-pestanas como xbased (Video / Audio / System / Interface) */
+static const char *SET_TABS[4] = {"VIDEO", "AUDIO", "SYSTEM", "INTERFACE"};
+static int g_settab = 0;
+static bool g_anim = true;
+static bool g_mute = false;
+
+struct Setting {
+    const char *label;
+    char value[28];
+    bool toggle;
+    bool *flag;
+};
+
+static Setting g_settings[4][4] = {
+    { {"RESOLUCION", "720P 60HZ", false, NULL},
+      {"VSYNC",      "ON",        true,  &g_vsync},
+      {"FILTRO",     "LINEAL",    false, NULL},
+      {"PANTALLA",   "COMPLETA",  false, NULL} },
+    { {"SALIDA",     "ESTEREO",   false, NULL},
+      {"VOLUMEN",    "80",        false, NULL},
+      {"SILENCIO",   "NO",        true,  &g_mute},
+      {"LATENCIA",   "BAJA",      false, NULL} },
+    { {"IDIOMA",     "ESPANOL",   false, NULL},
+      {"REGION",     "AUTO",      false, NULL},
+      {"BIOS",       "NO REQUERIDA", false, NULL},
+      {"CONSOLA",    "XBOX",      false, NULL} },
+    { {"TEMA",       "XBOX GREEN", false, NULL},
+      {"MOSTRAR FPS","ON",        true,  &g_show_fps},
+      {"ANIMACION",  "ON",        true,  &g_anim},
+      {"LOG",        "ON",        false, NULL} },
+};
+
+static void toast(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_toast, sizeof(g_toast), fmt, ap);
+    va_end(ap);
+    g_toast_until = time(NULL) + 4;
+    ps3Log("[UI] %s", g_toast);
+}
+
+static uint64_t now_us(void) {
+    u64 sec = 0, nsec = 0;
+    sysGetCurrentTime(&sec, &nsec);
+    return (uint64_t)sec * 1000000ULL + (uint64_t)nsec / 1000ULL;
+}
+
+static void mkdirs(const char *path) {
+    char tmp[512];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') { *p = 0; mkdir(tmp, 0777); *p = '/'; }
+    }
+    mkdir(tmp, 0777);
+}
+
+static void fmt_size(unsigned long long bytes, char *out, size_t n) {
+    if (bytes >= (1ULL << 30))
+        snprintf(out, n, "%.1f GB", (double)bytes / (double)(1ULL << 30));
+    else if (bytes >= (1ULL << 20))
+        snprintf(out, n, "%.0f MB", (double)bytes / (double)(1ULL << 20));
+    else
+        snprintf(out, n, "%.0f KB", (double)bytes / 1024.0);
+}
+
+static int has_default_xbe(const char *dir) {
+    char p[512];
+    snprintf(p, sizeof(p), "%s/default.xbe", dir);
+    struct stat st;
+    return stat(p, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static void add_game(const char *name, const char *path, const char *kind,
+                     unsigned long long size) {
+    if (g_ngames >= (int)(sizeof(g_games) / sizeof(g_games[0]))) return;
+    Game *g = &g_games[g_ngames++];
+    snprintf(g->name, sizeof(g->name), "%s", name);
+    snprintf(g->path, sizeof(g->path), "%s", path);
+    snprintf(g->kind, sizeof(g->kind), "%s", kind);
+    g->size = size;
+}
+
+static void scan_dir(const char *dir, int depth) {
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *e;
+    char full[512];
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        snprintf(full, sizeof(full), "%s/%s", dir, e->d_name);
+        struct stat st;
+        if (stat(full, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            if (depth < 2) {
+                if (has_default_xbe(full))
+                    add_game(e->d_name, full, "XBE", 0);
+                else
+                    scan_dir(full, depth + 1);
+            }
+            continue;
+        }
+        const char *ext = strrchr(e->d_name, '.');
+        if (!ext) continue;
+        if (strcasecmp(ext, ".iso") == 0 || strcasecmp(ext, ".xiso") == 0)
+            add_game(e->d_name, full, "XISO", (unsigned long long)st.st_size);
+        else if (strcasecmp(ext, ".xbe") == 0)
+            add_game(e->d_name, full, "XBE", (unsigned long long)st.st_size);
+    }
+    closedir(d);
+}
+
+static int game_cmp(const void *a, const void *b) {
+    const Game *ga = (const Game *)a;
+    const Game *gb = (const Game *)b;
+    return strcasecmp(ga->name, gb->name);
+}
+
+static void scan_games(void) {
+    g_ngames = 0;
+    scan_dir("/dev_hdd0/ROMS/XBOX", 0);
+    if (g_ngames > 1)
+        qsort(g_games, (size_t)g_ngames, sizeof(Game), game_cmp);
+    if (g_gamesel >= g_ngames) g_gamesel = g_ngames > 0 ? g_ngames - 1 : 0;
+    ps3Log("[SCAN] %s: %d entradas Xbox", "/dev_hdd0/ROMS/XBOX", g_ngames);
+    for (int i = 0; i < g_ngames && i < 10; i++)
+        ps3Log("[SCAN]   %d) %s [%s]", i, g_games[i].name, g_games[i].kind);
+}
+
+/* ============================================================
+ * DIBUJO COMUN
+ * ============================================================ */
+static void draw_background(uint32_t *fb) {
+    for (int y = 0; y < FB_H; y++) {
+        uint32_t col = (y < FB_H / 2) ? COL_BG : COL_BG2;
+        uint32_t *row = fb + y * FB_PITCH;
+        for (int x = 0; x < FB_W; x++) row[x] = col;
+    }
+}
+
+static void draw_header(uint32_t *fb) {
+    rect(fb, 0, 0, FB_W, 92, COL_PANEL);
+    rect(fb, 0, 90, FB_W, 2, COL_GREEN);
+    xbox_logo(fb, 46, 46, 20, COL_GREEN, COL_LIME, COL_PANEL);
+    txt(fb, COL_TEXT, 84, 26, 6, "XBOX");
+    txt(fb, COL_LIME, 84, 74, 1, "PS3 DASHBOARD - PHASE 0");
+
+    int x = 330;
+    for (int i = 0; i < 6; i++) {
+        int w = text_width(TABS[i], 3) + 28;
+        if (i == g_tab) {
+            rect(fb, x - 8, 30, w, 34, COL_GREEN);
+            txt(fb, 0xFFFFFFFF, x, 38, 3, TABS[i]);
+        } else {
+            txt(fb, COL_DIM, x, 38, 3, TABS[i]);
+        }
+        x += w + 6;
+    }
+}
+
+static void draw_footer(uint32_t *fb, const char *hint, bool beat, const char *fpsText) {
+    rect(fb, 0, FB_H - 48, FB_W, 48, COL_PANEL);
+    rect(fb, 0, FB_H - 50, FB_W, 2, COL_GREEN);
+    txt(fb, COL_MUTED, 24, FB_H - 36, 1, hint);
+    txt(fb, COL_GOLD, 24, FB_H - 20, 1, "START + SELECT: SALIR DE EMERGENCIA");
+    if (g_show_fps)
+        txt(fb, COL_DIM, 1030, FB_H - 30, 2, fpsText);
+    xbox_logo(fb, 1228, FB_H - 24, beat ? 13 : 10, COL_GREEN, COL_LIME, COL_PANEL);
+}
+
+static void draw_toast(uint32_t *fb) {
+    if (!g_toast[0] || time(NULL) >= g_toast_until) return;
+    int w = text_width(g_toast, 3) + 40;
+    int x = (FB_W - w) / 2;
+    panel(fb, x, FB_H - 130, w, 54, COL_GREEN, COL_LIME);
+    txt(fb, 0xFFFFFFFF, x + 20, FB_H - 113, 3, g_toast);
+}
+
+/* ============================================================
+ * PANTALLAS
+ * ============================================================ */
+static void draw_dashboard(uint32_t *fb, time_t now) {
+    txt(fb, COL_TEXT, 64, 130, 8, "XBOX");
+    txt(fb, COL_LIME, 66, 200, 6, "PLAYSTATION 3 EDITION");
+    txt(fb, COL_DIM, 66, 246, 2, "Interfaz del dashboard - nucleo de emulacion en Fase 1");
+
+    const int cy = 300, ch = 150, gap = 24;
+    const int cw = (FB_W - 64 * 2 - gap * 2) / 3;
+    const char *titles[3] = {"GAMES", "MEMORY", "NETWORK"};
+    char vals[3][64];
+    snprintf(vals[0], sizeof(vals[0]), "%d TITULOS", g_ngames);
+    snprintf(vals[1], sizeof(vals[1]), "64 MB XBOX / 256 MB PS3");
+    snprintf(vals[2], sizeof(vals[2]), "OFFLINE");
+    uint32_t accents[3] = {COL_LIME, COL_CYAN, COL_GOLD};
+    for (int i = 0; i < 3; i++) {
+        int x = 64 + i * (cw + gap);
+        panel(fb, x, cy, cw, ch, COL_PANEL2, COL_BORDER);
+        rect(fb, x + 2, cy + 2, cw - 4, 4, accents[i]);
+        txt(fb, COL_DIM, x + 20, cy + 24, 3, titles[i]);
+        int val_scale = (i == 1) ? 2 : 3;  /* Memory: texto mas pequeno */
+        txt(fb, accents[i], x + 20, cy + 66, val_scale, vals[i]);
+        txt(fb, COL_MUTED, x + 20, cy + 108, 2, (i == 0) ? "BIBLIOTECA DE JUEGOS"
+                                                       : (i == 1) ? "RAM UNIFICADA XBOX"
+                                                                  : "INSIGNIA / SYSTEM LINK");
+    }
+
+    panel(fb, 64, 480, FB_W - 128, 150, COL_PANEL, COL_BORDER);
+    txt(fb, COL_LIME, 84, 498, 3, "RECIENTES");
+    if (g_ngames == 0) {
+        txt(fb, COL_MUTED, 84, 540, 3, "NO HAY JUEGOS EN /DEV_HDD0/ROMS/XBOX");
+        txt(fb, COL_MUTED, 84, 576, 2, "COPIA XISO/ISO O CARPETAS CON DEFAULT.XBE Y PULSA TRIANGULO");
+    } else {
+        for (int i = 0; i < g_ngames && i < 4; i++) {
+            char line[128];
+            snprintf(line, sizeof(line), "%s  [%s]", g_games[i].name, g_games[i].kind);
+            txt(fb, i == 0 ? COL_TEXT : COL_DIM, 84, 536 + i * 24, 2, line);
+        }
+    }
+
+    char clockbuf[32];
+    struct tm tmv;
+    localtime_r(&now, &tmv);
+    snprintf(clockbuf, sizeof(clockbuf), "%02d/%02d/%04d  %02d:%02d",
+             tmv.tm_mday, tmv.tm_mon + 1, tmv.tm_year + 1900, tmv.tm_hour, tmv.tm_min);
+    txt(fb, COL_DIM, FB_W - 64 - text_width(clockbuf, 3), 140, 3, clockbuf);
+    txt(fb, COL_MUTED, FB_W - 64 - text_width("XBOXPS300 - FASE 0", 2), 174, 2,
+        "XBOXPS300 - FASE 0");
+}
+
+static void draw_games(uint32_t *fb) {
+    txt(fb, COL_TEXT, 64, 122, 5, "GAMES");
+    txtf(fb, COL_DIM, 64, 168, 2, "%d TITULOS  -  /DEV_HDD0/ROMS/XBOX", g_ngames);
+
+    const int lx = 64, ly = 204, lw = 730, lh = 420;
+    panel(fb, lx, ly, lw, lh, COL_PANEL, COL_BORDER);
+
+    if (g_ngames == 0) {
+        txt_center(fb, COL_MUTED, lx + lw / 2, ly + 150, 3, "NO SE ENCONTRARON JUEGOS");
+        txt_center(fb, COL_MUTED, lx + lw / 2, ly + 196, 2, "XISO/ISO O CARPETAS CON DEFAULT.XBE");
+        txt_center(fb, COL_MUTED, lx + lw / 2, ly + 224, 2, "TRIANGULO PARA REESCANEAR");
+    } else {
+        int page = g_gamesel / 10;
+        int first = page * 10;
+        for (int i = 0; i < 10; i++) {
+            int idx = first + i;
+            if (idx >= g_ngames) break;
+            int y = ly + 14 + i * 39;
+            if (idx == g_gamesel) {
+                rect(fb, lx + 8, y - 4, lw - 16, 34, COL_GREEN);
+                txt(fb, 0xFFFFFFFF, lx + 22, y + 2, 3, ">");
+            }
+            txt(fb, idx == g_gamesel ? 0xFFFFFFFF : COL_TEXT, lx + 52, y + 2, 3,
+                g_games[idx].name);
+            txt(fb, idx == g_gamesel ? 0xFFDFFFDF : COL_MUTED, lx + lw - 92, y + 4, 2,
+                g_games[idx].kind);
+        }
+        txtf(fb, COL_MUTED, lx + 20, ly + lh - 30, 2, "PAGINA %d/%d", page + 1,
+             (g_ngames + 9) / 10);
+    }
+
+    const int px = lx + lw + 24, pw = FB_W - 64 - px;
+    panel(fb, px, ly, pw, lh, COL_PANEL2, COL_BORDER);
+    txt(fb, COL_LIME, px + 20, ly + 20, 2, "DETALLE");
+    if (g_ngames > 0) {
+        const Game *g = &g_games[g_gamesel];
+        char sz[32];
+        fmt_size(g->size, sz, sizeof(sz));
+        txt(fb, COL_TEXT, px + 20, ly + 60, 2, g->name);
+        txtf(fb, COL_DIM, px + 20, ly + 100, 1, "TIPO: %s", g->kind);
+        txtf(fb, COL_DIM, px + 20, ly + 120, 1, "TAMANO: %s", g->size ? sz : "CARPETA XBE");
+        txt(fb, COL_DIM, px + 20, ly + 140, 1, "RUTA:");
+        txt(fb, COL_MUTED, px + 20, ly + 158, 1, g->path);
+        rect(fb, px + 20, ly + 190, pw - 40, 2, COL_BORDER);
+        txt(fb, COL_GOLD, px + 20, ly + 210, 1, "ESTADO DEL NUCLEO");
+        txt(fb, COL_TEXT, px + 20, ly + 230, 1, "FASE 1: INTERPRETE + GPU SOFTWARE");
+        txt(fb, COL_MUTED, px + 20, ly + 250, 1, "LA EMULACION AUN NO ESTA INCLUIDA");
+        txt(fb, COL_LIME, px + 20, ly + 280, 2, "X: ABRIR FICHA");
+    } else {
+        txt(fb, COL_MUTED, px + 20, ly + 80, 2, "SIN SELECCION");
+    }
+}
+
+static void draw_detail(uint32_t *fb) {
+    const int x = 64, y = 130, w = FB_W - 128, h = 494;
+    panel(fb, x, y, w, h, COL_PANEL, COL_BORDER);
+    rect(fb, x + 2, y + 2, w - 4, 5, COL_LIME);
+
+    if (g_ngames == 0) {
+        txt(fb, COL_TEXT, x + 32, y + 32, 3, "SIN JUEGO SELECCIONADO");
+        return;
+    }
+    const Game *g = &g_games[g_gamesel];
+    char sz[32];
+    fmt_size(g->size, sz, sizeof(sz));
+
+    txt(fb, COL_TEXT, x + 32, y + 40, 4, g->name);
+    txtf(fb, COL_LIME, x + 32, y + 96, 2, "%s", g->kind);
+    txtf(fb, COL_DIM, x + 32, y + 136, 2, "TAMANO: %s", g->size ? sz : "CARPETA XBE");
+    txt(fb, COL_DIM, x + 32, y + 168, 1, "RUTA:");
+    txt(fb, COL_MUTED, x + 32, y + 190, 1, g->path);
+
+    rect(fb, x + 32, y + 230, w - 64, 2, COL_BORDER);
+    txt(fb, COL_GOLD, x + 32, y + 250, 2, "NUCLEO DE EMULACION - FASE 1");
+    txt(fb, COL_TEXT, x + 32, y + 280, 1, "EL FRONTEND YA ESTA LIMPIO Y SEPARADO DEL CORE SATURN.");
+    txt(fb, COL_TEXT, x + 32, y + 304, 1, "LA SIGUIENTE FASE ANADE INTERPRETE X86, MEMORIA HUESPED Y GPU SOFTWARE.");
+    txt(fb, COL_MUTED, x + 32, y + 328, 1, "TELEMETRIA: /DEV_HDD0/XBOXPS3.LOG");
+
+    txt(fb, COL_LIME, x + 32, y + 370, 2, "O: VOLVER     L1/R1: PESTANA");
+}
+
+static void draw_memory(uint32_t *fb) {
+    txt(fb, COL_TEXT, 64, 122, 5, "MEMORY");
+    txt(fb, COL_DIM, 64, 168, 2, "MEMORIA UNIFICADA XBOX Y ALMACENAMIENTO PS3");
+
+    panel(fb, 64, 212, 560, 200, COL_PANEL, COL_BORDER);
+    txt(fb, COL_LIME, 88, 236, 3, "XBOX RAM");
+    txt(fb, COL_TEXT, 88, 286, 5, "64 MB");
+    rect(fb, 88, 342, 512, 22, COL_PANEL2);
+    rect(fb, 90, 344, 300, 18, COL_GREEN);
+    txt(fb, COL_DIM, 88, 380, 1, "UMA: CPU Y GPU COMPARTEN EL MISMO BLOQUE");
+
+    panel(fb, 656, 212, FB_W - 64 - 656, 200, COL_PANEL, COL_BORDER);
+    txt(fb, COL_LIME, 680, 236, 3, "PS3 RAM");
+    txt(fb, COL_TEXT, 680, 286, 5, "256 MB");
+    rect(fb, 680, 342, 512, 22, COL_PANEL2);
+    rect(fb, 682, 344, 200, 18, COL_CYAN);
+    txt(fb, COL_DIM, 680, 380, 1, "XDR: RESERVAR BLOQUE HUESPED CONTIGUO");
+
+    panel(fb, 64, 436, FB_W - 128, 150, COL_PANEL2, COL_BORDER);
+    txt(fb, COL_LIME, 88, 456, 2, "ALMACENAMIENTO");
+    txt(fb, COL_TEXT, 88, 490, 1, "JUEGOS:   /DEV_HDD0/ROMS/XBOX");
+    txt(fb, COL_TEXT, 88, 510, 1, "SAVES:    /DEV_HDD0/XBOXPS3/SAVES");
+    txt(fb, COL_TEXT, 88, 530, 1, "CACHE:    /DEV_HDD0/XBOXPS3/CACHE");
+    txtf(fb, COL_DIM, 88, 550, 1, "TITULOS DETECTADOS: %d", g_ngames);
+}
+
+static void draw_settings(uint32_t *fb) {
+    txt(fb, COL_TEXT, 64, 122, 5, "SETTINGS");
+    txt(fb, COL_DIM, 64, 168, 2, "CONFIGURACION GLOBAL - ESTILO XBASED");
+
+    /* Sub-pestanas Video / Audio / System / Interface */
+    int tx = 64;
+    for (int i = 0; i < 4; i++) {
+        int w = text_width(SET_TABS[i], 2) + 26;
+        if (i == g_settab) {
+            rect(fb, tx, 196, w, 28, COL_GREEN);
+            txt(fb, 0xFFFFFFFF, tx + 13, 202, 2, SET_TABS[i]);
+        } else {
+            rect(fb, tx, 196, w, 28, COL_PANEL2);
+            txt(fb, COL_DIM, tx + 13, 202, 2, SET_TABS[i]);
+        }
+        tx += w + 8;
+    }
+
+    panel(fb, 64, 240, FB_W - 128, 320, COL_PANEL, COL_BORDER);
+    for (int i = 0; i < 4; i++) {
+        int y = 268 + i * 62;
+        if (i == g_settingsel) {
+            rect(fb, 80, y - 10, FB_W - 160, 50, COL_GREEN);
+            txt(fb, 0xFFFFFFFF, 100, y, 3, ">");
+        }
+        Setting *s = &g_settings[g_settab][i];
+        txt(fb, i == g_settingsel ? 0xFFFFFFFF : COL_TEXT, 136, y, 3, s->label);
+        txt(fb, i == g_settingsel ? 0xFFDFFFDF : COL_LIME,
+            FB_W - 100 - text_width(s->value, 3), y, 3, s->value);
+        if (s->toggle)
+            txt(fb, COL_MUTED, FB_W - 62, y + 6, 2, "X");
+    }
+    txt(fb, COL_MUTED, 64, 584, 2, "IZQUIERDA/DERECHA: SUB-PESTANA   ARRIBA/ABAJO: OPCION   X: CAMBIAR");
+    txt(fb, COL_MUTED, 64, 612, 2, "BIOS: XBOX NO NECESITA BIOS (A DIFERENCIA DEL CORE SATURN)");
+}
+
+static void draw_online(uint32_t *fb) {
+    txt(fb, COL_TEXT, 64, 122, 5, "ONLINE");
+    txt(fb, COL_DIM, 64, 168, 2, "XBOX LIVE / INSIGNIA / SYSTEM LINK");
+
+    panel(fb, 64, 212, 540, 180, COL_PANEL, COL_BORDER);
+    txt(fb, COL_RED, 88, 236, 3, "ESTADO: OFFLINE");
+    txt(fb, COL_TEXT, 88, 286, 2, "INSIGNIA: NO CONFIGURADO");
+    txt(fb, COL_TEXT, 88, 312, 2, "SYSTEM LINK: DISPONIBLE EN FASE 4");
+    txt(fb, COL_MUTED, 88, 348, 2, "X: PROBAR CONEXION");
+
+    panel(fb, 628, 212, FB_W - 64 - 628, 180, COL_PANEL2, COL_BORDER);
+    txt(fb, COL_LIME, 652, 236, 3, "CUENTA");
+    txt(fb, COL_TEXT, 652, 286, 2, "JUGADOR: LOCAL");
+    txt(fb, COL_TEXT, 652, 312, 2, "GAMERTAG: XBOXPS3");
+    txt(fb, COL_TEXT, 652, 338, 2, "XBOX LIVE: NO DISPONIBLE");
+
+    panel(fb, 64, 416, FB_W - 128, 160, COL_PANEL, COL_BORDER);
+    txt(fb, COL_LIME, 88, 436, 3, "RED");
+    txt(fb, COL_TEXT, 88, 480, 2, "LA EMULACION ONLINE REQUIERE EL NUCLEO Y EL SISTEMA DE RED XBOX.");
+    txt(fb, COL_TEXT, 88, 506, 2, "ESTA PANTALLA QUEDA PREPARADA PARA INSIGNIA Y XLink KAI.");
+    txt(fb, COL_MUTED, 88, 544, 2, "PS3: 192.168.100.82 (HEN, FTP 21)");
+}
+
+static void draw_about(uint32_t *fb) {
+    txt(fb, COL_TEXT, 64, 122, 5, "ABOUT");
+    txt(fb, COL_DIM, 64, 168, 2, "XBOXPS3 - DASHBOARD GCM/RSX PARA PLAYSTATION 3");
+
+    panel(fb, 64, 212, FB_W - 128, 360, COL_PANEL, COL_BORDER);
+    txt(fb, COL_LIME, 88, 236, 3, "XBOXPS3");
+    txt(fb, COL_TEXT, 88, 280, 2, "VERSION:   V0.1 - FASE 0 (INTERFAZ)");
+    txtf(fb, COL_TEXT, 88, 306, 2, "BUILD:     %s", PKG_BUILD_STAMP);
+    txt(fb, COL_TEXT, 88, 332, 2, "BASE:      XBASED 1.2.28 (GPL-3.0)");
+    txt(fb, COL_TEXT, 88, 358, 2, "FRONTEND:  RSX/GCM DIRECTO, TIPOGRAFIA BITMAP 5X7");
+    txt(fb, COL_TEXT, 88, 384, 2, "TITLE ID:  XBOXPS300");
+    txt(fb, COL_TEXT, 88, 410, 2, "LOG:       /DEV_HDD0/XBOXPS3.LOG");
+    txt(fb, COL_TEXT, 88, 436, 2, "JUEGOS:    /DEV_HDD0/ROMS/XBOX");
+    txt(fb, COL_MUTED, 88, 484, 2, "EL NUCLEO XBOX SE IMPLEMENTARA EN LAS SIGUIENTES FASES:");
+    txt(fb, COL_MUTED, 88, 510, 2, "INTERPRETE X86, MEMORIA HUESPED, GPU SOFTWARE Y JIT.");
+    txt(fb, COL_GOLD, 88, 548, 2, "SALIDA DE EMERGENCIA: START + SELECT");
+}
+
+/* ============================================================
+ * MAIN
+ * ============================================================ */
+int main(int argc, char **argv) {
+    (void)argc; (void)argv;
+    ps3LogInit(PKG_FILE_NAME, PKG_BUILD_STAMP);
+    ps3HeartbeatStart();
+    ps3SetStage("RSX_INIT");
+
+    void *host_addr = memalign(1024 * 1024, 1024 * 1024);
+    gcmContextData *ctx = NULL;
+    rsxInit(&ctx, 0x10000, 1024 * 1024, host_addr);
+
+    videoConfiguration vcfg;
+    memset(&vcfg, 0, sizeof(vcfg));
+    vcfg.resolution = VIDEO_RESOLUTION_720;
+    vcfg.format = VIDEO_BUFFER_FORMAT_XRGB;
+    vcfg.pitch = FB_W * 4;
+    videoConfigure(0, &vcfg, NULL, 0);
+    gcmSetFlipMode(GCM_FLIP_VSYNC);
+
+    uint32_t *buf[2];
+    uint32_t off[2];
+    for (int i = 0; i < 2; i++) {
+        buf[i] = (uint32_t *)rsxMemalign(64, FB_W * FB_H * 4);
+        rsxAddressToOffset(buf[i], &off[i]);
+        gcmSetDisplayBuffer(i, off[i], FB_PITCH * 4, FB_W, FB_H);
+    }
+    gcmResetFlipStatus();
+
+    ioPadInit(7);
+    padInfo pinfo;
+    padData pdata;
+    memset(&pinfo, 0, sizeof(pinfo));
+    memset(&pdata, 0, sizeof(pdata));
+
+    ps3SetStage("DATA_DIRS");
+    mkdirs("/dev_hdd0/xboxps3");
+    mkdirs("/dev_hdd0/xboxps3/saves");
+    mkdirs("/dev_hdd0/xboxps3/cache");
+    ps3Log("[BOOT] datos en /dev_hdd0/xboxps3");
+
+    ps3SetStage("ROM_SCAN");
+    scan_games();
+
+    int curBuf = 0;
+    uint64_t fpsStart = now_us();
+    unsigned fpsFrames = 0;
+    char fpsText[32] = "FPS --.-";
+    bool run = true;
+    uint32_t prev = 0;
+    int cooldown = 0;
+
+    ps3SetStage("MAIN_LOOP");
+    ps3Log("[BOOT] dashboard listo");
+
+    while (run) {
+        sysUtilCheckCallback();
+        ioPadGetInfo(&pinfo);
+
+        if (cooldown > 0) cooldown--;
+
+        uint32_t now = 0;
+        if (pinfo.status[0] && ioPadGetData(0, &pdata) == 0) {
+            if (pdata.BTN_UP || pdata.ANA_L_V < 90)       now |= 1u << 0;
+            if (pdata.BTN_DOWN || pdata.ANA_L_V > 166)    now |= 1u << 1;
+            if (pdata.BTN_LEFT)                            now |= 1u << 2;
+            if (pdata.BTN_RIGHT)                           now |= 1u << 3;
+            if (pdata.BTN_CROSS)                           now |= 1u << 4;
+            if (pdata.BTN_CIRCLE)                          now |= 1u << 5;
+            if (pdata.BTN_TRIANGLE)                        now |= 1u << 6;
+            if (pdata.BTN_SQUARE)                          now |= 1u << 7;
+            if (pdata.BTN_L1)                              now |= 1u << 8;
+            if (pdata.BTN_R1)                              now |= 1u << 9;
+            if (pdata.BTN_START)                           now |= 1u << 10;
+            if (pdata.BTN_SELECT)                          now |= 1u << 11;
+
+            uint32_t press = now & ~prev;
+            prev = now;
+
+            /* Salida de emergencia: START + SELECT */
+            if (pdata.BTN_SELECT && pdata.BTN_START) {
+                ps3Log("[UI] salida de emergencia START+SELECT");
+                run = false;
+                break;
+            }
+
+            if (cooldown == 0) {
+                if (press & ((1u << 8) | (1u << 9))) {
+                    int dir = (press & (1u << 9)) ? 1 : -1;
+                    g_tab = (g_tab + dir + 6) % 6;
+                    g_detail = false;
+                    ps3Log("[UI] pestana=%s", TABS[g_tab]);
+                    cooldown = 10;
+                } else if (!g_detail) {
+                    if (g_tab == 1) {
+                        if (press & (1u << 0)) {
+                            if (g_ngames > 0) g_gamesel = (g_gamesel + g_ngames - 1) % g_ngames;
+                            cooldown = 7;
+                        } else if (press & (1u << 1)) {
+                            if (g_ngames > 0) g_gamesel = (g_gamesel + 1) % g_ngames;
+                            cooldown = 7;
+                        } else if (press & (1u << 6)) {
+                            scan_games();
+                            toast("BIBLIOTECA REESCANEADA: %d TITULOS", g_ngames);
+                            cooldown = 20;
+                        } else if (press & (1u << 4)) {
+                            if (g_ngames > 0) {
+                                g_detail = true;
+                                ps3Log("[UI] ficha: %s", g_games[g_gamesel].name);
+                            } else {
+                                toast("NO HAY JUEGOS PARA ABRIR");
+                            }
+                            cooldown = 14;
+                        }
+                    } else if (g_tab == 3) {
+                        if (press & (1u << 2)) {
+                            g_settab = (g_settab + 3) % 4;
+                            g_settingsel = 0;
+                            cooldown = 10;
+                        } else if (press & (1u << 3)) {
+                            g_settab = (g_settab + 1) % 4;
+                            g_settingsel = 0;
+                            cooldown = 10;
+                        } else if (press & (1u << 0)) {
+                            g_settingsel = (g_settingsel + 3) % 4;
+                            cooldown = 7;
+                        } else if (press & (1u << 1)) {
+                            g_settingsel = (g_settingsel + 1) % 4;
+                            cooldown = 7;
+                        } else if (press & (1u << 4)) {
+                            Setting *s = &g_settings[g_settab][g_settingsel];
+                            if (s->toggle && s->flag) {
+                                *s->flag = !*s->flag;
+                                snprintf(s->value, sizeof(s->value), "%s",
+                                         *s->flag ? "ON" : "OFF");
+                                toast("%s: %s", s->label, s->value);
+                            } else {
+                                toast("%s: VALOR FIJO EN FASE 0", s->label);
+                            }
+                            cooldown = 14;
+                        }
+                    } else if (g_tab == 0) {
+                        if (press & (1u << 4)) {
+                            g_tab = 1;
+                            cooldown = 14;
+                        }
+                    } else if (g_tab == 2) {
+                        if (press & (1u << 4)) {
+                            g_tab = 0;
+                            cooldown = 14;
+                        }
+                    } else if (g_tab == 4) {
+                        if (press & (1u << 4)) {
+                            toast("RED NO CONFIGURADA EN FASE 0");
+                            cooldown = 14;
+                        }
+                    }
+                } else {
+                    /* Ficha de juego: solo navegacion, sin lanzar nada */
+                    if (press & (1u << 5)) {
+                        g_detail = false;
+                        cooldown = 12;
+                    } else if (press & (1u << 4)) {
+                        toast("INTERFAZ SIN FUNCIONES EN FASE 0");
+                        cooldown = 16;
+                    }
+                }
+            }
+        }
+
+        bool beat = (now_us() / 500000ULL) & 1u;
+        uint32_t *fb = buf[curBuf];
+        draw_background(fb);
+        draw_header(fb);
+
+        if (g_detail) {
+            draw_detail(fb);
+            draw_footer(fb, "O: VOLVER   L1/R1: PESTANA   SOLO INTERFAZ (FASE 0)", beat, fpsText);
+        } else {
+            switch (g_tab) {
+                case 0: draw_dashboard(fb, time(NULL));
+                        draw_footer(fb, "X: ABRIR GAMES   L1/R1: PESTANA", beat, fpsText);
+                        break;
+                case 1: draw_games(fb);
+                        draw_footer(fb, "X: ABRIR   TRIANGULO: REESCANEAR   L1/R1: PESTANA", beat, fpsText);
+                        break;
+                case 2: draw_memory(fb);
+                        draw_footer(fb, "L1/R1: PESTANA   X: VOLVER AL DASHBOARD", beat, fpsText);
+                        break;
+                case 3: draw_settings(fb);
+                        draw_footer(fb, "X: CAMBIAR   ARRIBA/ABAJO: SELECCIONAR   L1/R1: PESTANA", beat, fpsText);
+                        break;
+                case 4: draw_online(fb);
+                        draw_footer(fb, "X: PROBAR RED   L1/R1: PESTANA", beat, fpsText);
+                        break;
+                default: draw_about(fb);
+                        draw_footer(fb, "L1/R1: PESTANA   START + SELECT: SALIR", beat, fpsText);
+                        break;
+            }
+        }
+
+        draw_toast(fb);
+
+        uint64_t t = now_us();
+        fpsFrames++;
+        if (t - fpsStart >= 1000000ULL) {
+            double secs = (double)(t - fpsStart) / 1000000.0;
+            snprintf(fpsText, sizeof(fpsText), "FPS %4.1f", (double)fpsFrames / secs);
+            fpsStart = t;
+            fpsFrames = 0;
+        }
+
+        gcmSetFlip(ctx, curBuf);
+        rsxFlushBuffer(ctx);
+        int guard = 0;
+        while (gcmGetFlipStatus() != 0) {
+            sysUtilCheckCallback();
+            usleep(200);
+            if (++guard > 5000) break;
+        }
+        gcmResetFlipStatus();
+        curBuf ^= 1;
+    }
+
+    ps3HeartbeatStop();
+    ioPadEnd();
+    ps3SetStage("EXIT");
+    ps3Log("[UI] FIN");
+    ps3LogFlush();
+    return 0;
+}
