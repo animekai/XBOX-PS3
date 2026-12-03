@@ -135,8 +135,6 @@ make pkg            # PKG firmado en out/ + copia en backups/
 - **Escaneo:** cuenta de títulos + lista de los 10 primeros (tipo, tamaño, ruta)
 - **FPS real:** calculado cada segundo, visible en pantalla si `MOSTRAR FPS = ON`
 
-> **Nunca** escribir ni rotar logs de otros proyectos (`sega_ps3.log`, `openlara_ps3.log`, `pcfx4ps3.log`, `opentesarena_ps3.log`).
-
 ---
 
 ## 🗺️ Hoja de ruta (Roadmap)
