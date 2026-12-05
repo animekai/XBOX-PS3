@@ -44,18 +44,25 @@ El núcleo de emulación (intérprete x86, GPU software NV2A, APU, kernel HLE) s
 ## 📦 Estructura del repositorio
 
 ```
-ps3/XboxPS3/
-├── Makefile              # Build system (solo main.cpp + ps3_log.cpp)
-├── src/
-│   ├── main.cpp          # Dashboard completo (RSX/GCM, input, UI, escaneo)
-│   ├── ps3_log.cpp       # Telemetría: log rotativo, heartbeat 500 ms, etapas
-│   └── ps3_log.h
-├── pkg/
-│   ├── ICON0.PNG         # Icono Xbox (140×140)
-│   └── PIC1.PNG          # Banner Xbox (1920×1080)
-├── tools/
-│   └── deploy.sh         # FTP + webMAN install + verificación SFO + limpieza
-├── AGENTS.md             # Reglas del proyecto (rutas, versionado, deploy, BE)
+├── core/                 # Núcleo portable (compilable en PC/PS3)
+│   ├── cpu_interp.c/h    # Intérprete x86→PPU (MOV, PUSH/POP, CALL/RET, JMP/Jcc, ADD/SUB, etc.)
+│   ├── vm_ps3.c/h        # VM 64 MB UMA, helpers LE, guest-to-host translation
+│   ├── xbe_ps3.c/h       # Loader XBE 5 estrategias (directo, XISO std, extract-xiso, DVD offsets, full scan)
+│   ├── xbox_core.c/h     # API portable: create/load/run_frame/framebuffer/input
+│   └── kernel_ps3/       # Kernel HLE + 520 ordinals xboxkrnl desde Xenia
+├── ps3/XboxPS3/          # Frontend PS3 (Fase 0)
+│   ├── Makefile          # Build system (linka core/ + frontend)
+│   ├── src/
+│   │   ├── main.cpp      # Dashboard completo (RSX/GCM, input, UI, escaneo)
+│   │   ├── ps3_log.cpp   # Telemetría: log rotativo, heartbeat 500 ms, etapas
+│   │   └── ps3_log.h
+│   ├── pkg/
+│   │   ├── ICON0.PNG     # Icono Xbox (140×140)
+│   │   └── PIC1.PNG      # Banner Xbox (1920×1080)
+│   ├── tools/
+│   │   └── deploy.sh     # FTP + webMAN install + verificación SFO + limpieza
+│   └── AGENTS.md         # Reglas del proyecto (rutas, versionado, deploy, BE)
+├── Makefile              # Build system raíz (opcional)
 ├── PORTING.md            # Análisis de viabilidad, fases, decisiones de arquitectura
 └── README.md             # Este archivo
 ```
