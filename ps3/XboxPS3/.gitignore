@@ -1,0 +1,29 @@
+# Build artifacts
+out/
+backups/
+build/
+*.o
+*.elf
+*.self
+*.fake.self
+EBOOT.BIN
+*.pkg
+
+# Timestamps
+.build_timestamp
+
+# IDE / editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs (local only, not committed)
+*.log
+*.bak
+*.bak.*

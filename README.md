@@ -61,8 +61,8 @@ El núcleo de emulación (intérprete x86, GPU software NV2A, APU, kernel HLE) s
 │   │   └── PIC1.PNG      # Banner Xbox (1920×1080)
 │   ├── tools/
 │   │   └── deploy.sh     # FTP + webMAN install + verificación SFO + limpieza
-│   └── AGENTS.md         # Reglas del proyecto (rutas, versionado, deploy, BE)
-├── Makefile              # Build system raíz (opcional)
+│   └── .gitignore        # Excluye salidas de build, PKG, logs
+├── Makefile              # Wrapper: compila ps3/XboxPS3 y enlaza core/
 ├── PORTING.md            # Análisis de viabilidad, fases, decisiones de arquitectura
 └── README.md             # Este archivo
 ```
@@ -76,7 +76,7 @@ El núcleo de emulación (intérprete x86, GPU software NV2A, APU, kernel HLE) s
 ### Requisitos
 - **PS3 toolchain** (GCC 13.2 `powerpc64-ps3-elf-*`) en `/usr/local/ps3dev`
 - PSL1GHT + portlibs
-- PS3 con HEN (Super Slim testeada) en IP `192.168.100.82`, FTP puerto 21, webMAN MOD 1.47.50+
+- PS3 con HEN (Super Slim testeada) en IP `TU_IP_PS3`, FTP puerto 21, webMAN MOD 1.47.50+
 
 ### Variables de entorno
 ```bash
@@ -113,8 +113,8 @@ make pkg            # PKG firmado en out/ + copia en backups/
 
    O manual:
    ```bash
-   curl -T out/XboxPS3_v0.1_*.pkg "ftp://192.168.100.82:21/dev_hdd0/packages/"
-   # Luego en navegador: http://192.168.100.82/install.ps3/dev_hdd0/packages/<pkg>
+   curl -T out/XboxPS3_v0.1_*.pkg "ftp://TU_IP_PS3:21/dev_hdd0/packages/"
+   # Luego en navegador: http://TU_IP_PS3/install.ps3/dev_hdd0/packages/<pkg>
    ```
 
 3. **Abrir "XboxPS3" desde el XMB**.

@@ -1,0 +1,34 @@
+# Build artifacts
+*.o
+*.a
+out/
+build/
+backups/
+*.elf
+*.self
+*.fake.self
+EBOOT.BIN
+*.pkg
+
+# Build stamps / logs
+.build_timestamp
+*.log
+*.bak
+*.bak.*
+
+# Local-only files (games, notes, private config)
+roms/
+AGENTS.md
+*.iso
+*.xiso
+*.tar
+*.7z
+*.zip
+.env
+
+# IDE / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

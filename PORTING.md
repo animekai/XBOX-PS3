@@ -113,7 +113,7 @@ VP, mezcla) es C portable. La salida de audio en PS3 puede hacerse por
 ## 4. Arquitectura del port
 
 ```
-/mnt/f/XBOXPS3/
+XBOXPS3/
   native/  hw/        árbol original de xbased (referencia, no se compila en PS3)
   core/               núcleo portable nuevo para PS3
     xbox_core.c       API pública: create/load/run_frame/framebuffer/input
