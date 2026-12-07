@@ -204,9 +204,16 @@ static xbox_input_t g_input;
 static uint32_t g_emu_frames = 0;
 static uint64_t g_emu_start_us = 0;
 
+/* NV2A flip handling (defined in vm_ps3.c) */
+extern volatile int g_nv2a_flip_pending;
+extern volatile uint32_t g_nv2a_flip_addr;
+
 /* Pad state global (para acceso desde emu_run_frame) */
 static padInfo g_pinfo;
 static padData g_pdata;
+
+/* NV2A clear color (updated by VM MMIO handler) */
+extern uint32_t g_nv2a_clear_color;
 
 static void emu_init(void) {
     if (g_core) return;
@@ -464,6 +471,24 @@ static void emu_run_frame(void) {
     } else {
         ps3Log("[EMU] ERROR: xbox_core_get_framebuffer fallo");
         ps3LogFlush();
+    }
+
+    /* NV2A flip handling: clear framebuffer with clear color, then present */
+    if (g_nv2a_flip_pending) {
+        if (g_frame.framebuffer) {
+            uint32_t w = g_frame.width;
+            uint32_t h = g_frame.height;
+            uint32_t pitch = g_frame.pitch / 4;
+            uint32_t clear_c = g_nv2a_clear_color;
+            for (uint32_t y = 0; y < h; y++) {
+                uint32_t *row = g_frame.framebuffer + y * pitch;
+                for (uint32_t x = 0; x < w; x++) row[x] = clear_c;
+            }
+        }
+        ps3Log("[NV2A] FLIP done: cleared %ux%u @ 0x%08X with 0x%08X",
+               g_frame.width, g_frame.height, g_nv2a_flip_addr, g_nv2a_clear_color);
+        ps3LogFlush();
+        g_nv2a_flip_pending = 0;
     }
 }
 

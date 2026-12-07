@@ -120,6 +120,104 @@ void vm_unmap_section(uint32_t guest_va, size_t size)
     }
 }
 
+/* ============================================================
+ * NV2A MMIO shadow registers (for reads)
+ * ============================================================ */
+static uint32_t g_nv2a_regs[NV2A_SIZE / 4];
+static uint32_t g_clear_color = 0xFF000000;
+static uint32_t g_clear_zstencil = 0x00FFFFFF;
+static uint32_t g_pfifo_put = 0;
+static uint32_t g_pfifo_get = 0;
+static uint32_t g_pfifo_instance = 0;
+static uint32_t g_pgraph_surface = 0;
+static uint32_t g_pcrct_start = 0;
+static uint32_t g_pgraph_fifo = 0;
+
+/* Exported for frontend clear/swap */
+uint32_t g_nv2a_clear_color = 0xFF000000;
+uint32_t g_nv2a_clear_zstencil = 0x00FFFFFF;
+
+/* Flip signal (defined in frontend) */
+volatile int g_nv2a_flip_pending = 0;
+volatile uint32_t g_nv2a_flip_addr = 0;
+
+/* NV2A MMIO write handler: intercept writes to GPU registers */
+int nv2a_mmio_write32(uint32_t guest_va, uint32_t val)
+{
+    if (guest_va < NV2A_BASE || guest_va >= NV2A_BASE + NV2A_SIZE) {
+        return 0; /* Not in NV2A range */
+    }
+
+    uint32_t off = guest_va - NV2A_BASE;
+    g_nv2a_regs[off / 4] = val; /* Shadow for reads */
+
+    switch (off) {
+    case NV_PFIFO_CACHE1_DMA_PUT:
+        g_pfifo_put = val;
+        ps3Log("[NV2A] PFIFO_CACHE1_DMA_PUT = 0x%08X (kick pushbuffer)", val);
+        ps3LogFlush();
+        /* In HLE, this would trigger pushbuffer decode.
+         * For minimal clear/swap, we just log it. */
+        break;
+
+    case NV_PFIFO_CACHE1_DMA_GET:
+        g_pfifo_get = val;
+        break;
+
+    case NV_PFIFO_CACHE1_DMA_INSTANCE:
+        g_pfifo_instance = val;
+        break;
+
+    case NV_PGRAPH_COLORCLEARVALUE:
+        g_clear_color = val;
+        g_nv2a_clear_color = val;
+        ps3Log("[NV2A] COLORCLEARVALUE = 0x%08X", val);
+        ps3LogFlush();
+        break;
+
+    case NV_PGRAPH_ZSTENCILCLEARVALUE:
+        g_clear_zstencil = val;
+        g_nv2a_clear_zstencil = val;
+        ps3Log("[NV2A] ZSTENCILCLEARVALUE = 0x%08X", val);
+        ps3LogFlush();
+        break;
+
+    case NV_PGRAPH_SURFACE:
+        g_pgraph_surface = val;
+        ps3Log("[NV2A] SURFACE (flip counter) = 0x%08X", val);
+        ps3LogFlush();
+        break;
+
+    case NV_PGRAPH_FIFO:
+        g_pgraph_fifo = val;
+        break;
+
+    case NV_PCRTC_START:
+        g_pcrct_start = val;
+        ps3Log("[NV2A] PCRTC_START = 0x%08X (FLIP!)", val);
+        ps3LogFlush();
+        /* FLIP: clear framebuffer with clear_color, then present */
+        {
+            extern int xbox_core_get_framebuffer(void *, void *);
+            /* We'll signal the frontend via a global flag */
+            extern volatile int g_nv2a_flip_pending;
+            extern volatile uint32_t g_nv2a_flip_addr;
+            g_nv2a_flip_pending = 1;
+            g_nv2a_flip_addr = val;
+        }
+        break;
+
+    case NV_PFB_CSTATUS:
+        /* Installed memory size - return fixed value on read */
+        break;
+
+    default:
+        break;
+    }
+
+    return 1; /* Handled - don't write to RAM */
+}
+
 void vm_memcpy_to_guest(uint32_t guest_va, const void *host_src, size_t size)
 {
     if (!g_vm_base) return;

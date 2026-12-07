@@ -48,6 +48,64 @@ int vm_map_section(uint32_t guest_va, const void *host_ptr, size_t size, int fla
 void vm_unmap_section(uint32_t guest_va, size_t size);
 
 /* ============================================================
+ * NV2A MMIO (0xFD000000 - 0xFE000000, 16 MB)
+ * Intercept writes to GPU registers for HLE clear/swap.
+ * ============================================================ */
+#define NV2A_BASE       0xFD000000u
+#define NV2A_SIZE       0x01000000u
+
+/* Key NV2A registers (offsets from NV2A_BASE) */
+#define NV_PMC_BOOT_0           0x000000u
+#define NV_PMC_INTR_0           0x000100u
+#define NV_PMC_INTR_EN_0        0x000140u
+#define NV_PFIFO_RAMHT          0x002210u
+#define NV_PFIFO_CACHE1_STATUS  0x003214u
+#define NV_PFIFO_CACHE1_DMA_PUSH 0x003220u
+#define NV_PFIFO_CACHE1_DMA_INSTANCE 0x00322Cu
+#define NV_PFIFO_CACHE1_DMA_PUT 0x003240u
+#define NV_PFIFO_CACHE1_DMA_GET 0x003244u
+#define NV_PFIFO_CACHE1_DMA_SUBROUTINE 0x00324Cu
+#define NV_PFIFO_RUNOUT_STATUS  0x002400u
+#define NV_PGRAPH_INTR          0x400100u
+#define NV_PGRAPH_INTR_EN       0x400140u
+#define NV_PGRAPH_STATUS        0x400700u
+#define NV_PGRAPH_TRAPPED_ADDR  0x400704u
+#define NV_PGRAPH_TRAPPED_DATA_LOW 0x400708u
+#define NV_PGRAPH_SURFACE       0x400710u
+#define NV_PGRAPH_INCREMENT     0x40071Cu
+#define NV_PGRAPH_FIFO          0x400720u
+#define NV_PGRAPH_COLORCLEARVALUE    0x40186Cu
+#define NV_PGRAPH_ZSTENCILCLEARVALUE 0x401A88u
+#define NV_PGRAPH_PATT_COLOR0  0x400B10u
+#define NV_PFB_CSTATUS          0x10020Cu
+#define NV_PFB_WBC              0x100410u
+#define NV_PCRTC_INTR_0         0x600100u
+#define NV_PCRTC_INTR_EN_0      0x600140u
+#define NV_PCRTC_START          0x600800u
+#define NV_PCRTC_RASTER         0x600808u
+#define NV_PTIMER_TIME_0        0x009400u
+#define NV_PTIMER_TIME_1        0x009410u
+#define NV_PTIMER_ALARM_0       0x009420u
+#define NV_PTIMER_INTR_0        0x009100u
+#define NV_PTIMER_INTR_EN_0     0x009140u
+#define NV_PVIDEO_BUFFER        0x008700u
+#define NV_PVIDEO_STOP          0x008704u
+#define NV_USER_DMA_PUT         0x800040u
+#define NV_USER_DMA_GET         0x800044u
+#define NV_USER_REF             0x800048u
+
+/* MMIO write handler: returns 1 if handled (don't write to RAM), 0 if not in MMIO range */
+int nv2a_mmio_write32(uint32_t guest_va, uint32_t val);
+
+/* NV2A flip signal (defined in frontend) */
+extern volatile int g_nv2a_flip_pending;
+extern volatile uint32_t g_nv2a_flip_addr;
+
+/* NV2A clear colors (updated by MMIO handler) */
+extern uint32_t g_nv2a_clear_color;
+extern uint32_t g_nv2a_clear_zstencil;
+
+/* ============================================================
  * Helpers de acceso Little-Endian (Xbox es LE, PPU es BE)
  * Úsalos SIEMPRE para leer/escribir datos del huésped.
  * Nunca uses memcpy + cast directo.
@@ -89,6 +147,7 @@ static inline void vm_write16(uint32_t guest_va, uint16_t val) {
 }
 
 static inline void vm_write32(uint32_t guest_va, uint32_t val) {
+    if (nv2a_mmio_write32(guest_va, val)) return;
     uint8_t *p = (uint8_t *)vm_translate(guest_va);
     if (p) {
         p[0] = val & 0xFF;
