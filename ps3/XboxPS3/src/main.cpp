@@ -1077,7 +1077,7 @@ int main(int argc, char **argv) {
                     g_detail = false;
                     ps3Log("[UI] pestana=%s", TABS[g_tab]);
                     cooldown = 10;
-                } else if (!g_detail) {
+                } else if (!g_emulating && !g_detail) {
                     if (g_tab == 1) {
                         if (press & (1u << 0)) {
                             if (g_ngames > 0) g_gamesel = (g_gamesel + g_ngames - 1) % g_ngames;
