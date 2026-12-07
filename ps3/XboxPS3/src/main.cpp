@@ -215,6 +215,9 @@ static padData g_pdata;
 /* NV2A clear color (updated by VM MMIO handler) */
 extern uint32_t g_nv2a_clear_color;
 
+/* NV2A set core for pushbuffer decode */
+extern "C" void nv2a_set_core(xbox_core_t *core);
+
 static void emu_init(void) {
     if (g_core) return;
     xbox_core_config_t cfg = {0};
@@ -222,6 +225,7 @@ static void emu_init(void) {
     cfg.enable_trace = 0;
     cfg.max_cycles_per_frame = 2000000;
     g_core = xbox_core_create(&cfg);
+    if (g_core) nv2a_set_core(g_core);
     if (!g_core) {
         ps3Log("[EMU] ERROR: xbox_core_create failed");
     } else {

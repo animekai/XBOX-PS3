@@ -7,10 +7,12 @@
  */
 
 #include "vm_ps3.h"
+#include "xbox_core.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 #include <malloc.h>
+#include <stdbool.h>
 
 /* Bloque principal de 64 MB */
 static void *g_vm_base = NULL;
@@ -141,6 +143,128 @@ uint32_t g_nv2a_clear_zstencil = 0x00FFFFFF;
 volatile int g_nv2a_flip_pending = 0;
 volatile uint32_t g_nv2a_flip_addr = 0;
 
+/* Frontend globals (avoid circular include) */
+static xbox_core_t *g_nv2a_core = NULL;
+
+void nv2a_set_core(xbox_core_t *core)
+{
+    g_nv2a_core = core;
+}
+
+/* ============================================================
+ * NV2A Pushbuffer decode (minimal)
+ * ============================================================ */
+/* NV2A method offsets (from xbased) */
+#define NV01_SUBCHANNEL            0x0000  /* SetObject: class, chID */
+#define NV11_SET_SURFACE_FORMAT    0x0180  /* color_fmt, depth_fmt, swizzle */
+#define NV10_CLEAR_SURFACE         0x0140  /* clear which buffers */
+#define NV20_KELVIN                0x1D00  /* 3D class base */
+#define NV20_CLEAR_SURFACE         0x1800  /* Kelvin clear (color, z, stencil) */
+#define NV20_FLIP_INCREMENT_WRITE  0x0468  /* Present/flip */
+
+/* Kelvin methods (offset from NV20_KELVIN) */
+#define KELVIN_SET_SURFACE_COLOR      0x0200
+#define KELVIN_SET_SURFACE_ZETA       0x0204
+#define KELVIN_CLEAR_SURFACE          0x0250
+#define KELVIN_BEGIN_END              0x0300
+#define KELVIN_DRAW_ARRAYS            0x0304
+
+static void nv2a_decode_pushbuffer(void)
+{
+    if (g_pfifo_get == g_pfifo_put) return;
+
+    /* Pushbuffer base from DMA_INSTANCE (4KB pages) */
+    uint32_t pb_base = g_pfifo_instance << 12;
+    uint32_t get = g_pfifo_get & 0xFFFFF; /* 20-bit offset within pushbuffer */
+    uint32_t put = g_pfifo_put & 0xFFFFF;
+
+    ps3Log("[NV2A] Decode pushbuffer: base=0x%08X GET=0x%05X PUT=0x%05X", pb_base, get, put);
+    ps3LogFlush();
+
+    while (get != put) {
+        uint32_t *cmd = (uint32_t *)vm_translate(pb_base + get);
+        if (!cmd) {
+            ps3Log("[NV2A] Invalid pushbuffer address at GET=0x%05X", get);
+            ps3LogFlush();
+            break;
+        }
+
+        uint32_t method = *cmd;
+        uint32_t subch = (method >> 13) & 0x7;      /* bits 15:13 */
+        uint32_t m_offset = method & 0x1FFF;         /* bits 12:0 */
+        uint32_t count = (method >> 18) & 0x7FF;     /* bits 28:18 */
+        bool noninc = (count == 0x7FF);              /* 0x7FF = non-incrementing */
+
+        if (noninc) count = 1;
+
+        ps3Log("[NV2A]   PB[%05X] method=0x%04X subch=%u count=%u noninc=%d",
+               get, m_offset, subch, count, noninc);
+        ps3LogFlush();
+
+        get = (get + 4) & 0xFFFFF;
+
+        /* Read data words */
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t *data = (uint32_t *)vm_translate(pb_base + get);
+            if (!data) break;
+            uint32_t val = *data;
+
+            uint32_t full_method = (subch << 13) | m_offset;
+
+            /* Handle common methods */
+            if (full_method == NV01_SUBCHANNEL) {
+                /* SET_OBJECT: val = class, subch encoded in method */
+                ps3Log("[NV2A]     SET_OBJECT subch=%u class=0x%08X", subch, val);
+                ps3LogFlush();
+            }
+            else if (full_method == NV11_SET_SURFACE_FORMAT) {
+                ps3Log("[NV2A]     SET_SURFACE_FORMAT color_fmt=%u depth_fmt=%u",
+                       val & 0xFF, (val >> 8) & 0xFF);
+                ps3LogFlush();
+            }
+            else if (full_method == NV10_CLEAR_SURFACE) {
+                /* Clear buffers: bit 0=color, 1=depth, 2=stencil */
+                ps3Log("[NV2A]     CLEAR_SURFACE buffers=0x%02X", val & 0x7);
+                ps3LogFlush();
+                if (val & 1) {
+                    /* Clear color buffer with current clear color */
+                    xbox_frame_t frame;
+                    if (g_nv2a_core && xbox_core_get_framebuffer(g_nv2a_core, &frame) == 0 && frame.framebuffer) {
+                        uint32_t w = frame.width, h = frame.height, pitch = frame.pitch / 4;
+                        for (uint32_t y = 0; y < h; y++) {
+                            uint32_t *row = frame.framebuffer + y * pitch;
+                            for (uint32_t x = 0; x < w; x++) row[x] = g_nv2a_clear_color;
+                        }
+                    }
+                }
+            }
+            else if (full_method == NV20_FLIP_INCREMENT_WRITE) {
+                ps3Log("[NV2A]     FLIP_INCREMENT_WRITE (present)");
+                ps3LogFlush();
+                g_nv2a_flip_pending = 1;
+                g_nv2a_flip_addr = g_pcrct_start; /* Use current display start */
+            }
+            else if (full_method >= NV20_KELVIN && full_method < NV20_KELVIN + 0x1000) {
+                /* Kelvin 3D methods - log but skip for now */
+                ps3Log("[NV2A]     KELVIN method 0x%04X = 0x%08X", full_method - NV20_KELVIN, val);
+                ps3LogFlush();
+            }
+            else {
+                ps3Log("[NV2A]     Unknown method 0x%04X = 0x%08X", full_method, val);
+                ps3LogFlush();
+            }
+
+            if (!noninc) m_offset += 4;
+            get = (get + 4) & 0xFFFFF;
+        }
+    }
+
+    /* Update GET to PUT */
+    g_pfifo_get = g_pfifo_put;
+    ps3Log("[NV2A] Pushbuffer done, GET=PUT=0x%05X", g_pfifo_get);
+    ps3LogFlush();
+}
+
 /* NV2A MMIO write handler: intercept writes to GPU registers */
 int nv2a_mmio_write32(uint32_t guest_va, uint32_t val)
 {
@@ -157,10 +281,10 @@ int nv2a_mmio_write32(uint32_t guest_va, uint32_t val)
     switch (off) {
     case NV_PFIFO_CACHE1_DMA_PUT:
         g_pfifo_put = val;
-        ps3Log("[NV2A] PFIFO_CACHE1_DMA_PUT = 0x%08X (kick pushbuffer)", val);
+        ps3Log("[NV2A] PFIFO_CACHE1_DMA_PUT = 0x%08X (kick pushbuffer, GET=0x%08X)", val, g_pfifo_get);
         ps3LogFlush();
-        /* In HLE, this would trigger pushbuffer decode.
-         * For minimal clear/swap, we just log it. */
+        /* Decode pushbuffer from GET to PUT */
+        nv2a_decode_pushbuffer();
         break;
 
     case NV_PFIFO_CACHE1_DMA_GET:
@@ -199,15 +323,9 @@ int nv2a_mmio_write32(uint32_t guest_va, uint32_t val)
         g_pcrct_start = val;
         ps3Log("[NV2A] PCRTC_START = 0x%08X (FLIP!)", val);
         ps3LogFlush();
-        /* FLIP: clear framebuffer with clear_color, then present */
-        {
-            extern int xbox_core_get_framebuffer(void *, void *);
-            /* We'll signal the frontend via a global flag */
-            extern volatile int g_nv2a_flip_pending;
-            extern volatile uint32_t g_nv2a_flip_addr;
-            g_nv2a_flip_pending = 1;
-            g_nv2a_flip_addr = val;
-        }
+        /* FLIP: signal frontend to clear framebuffer with clear_color */
+        g_nv2a_flip_pending = 1;
+        g_nv2a_flip_addr = val;
         break;
 
     case NV_PFB_CSTATUS:
