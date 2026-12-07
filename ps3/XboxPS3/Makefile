@@ -26,7 +26,8 @@ SRCS_C    := $(CORE_DIR)/vm_ps3.c \
              $(CORE_DIR)/xbox_core.c \
              $(CORE_DIR)/kernel_ps3/kernel_ps3.c \
              $(CORE_DIR)/kernel_ps3/export_resolver.c \
-             $(CORE_DIR)/kernel_ps3/xboxkrnl_ordinals.c
+             $(CORE_DIR)/kernel_ps3/xboxkrnl_ordinals.c \
+             $(CORE_DIR)/kernel_ps3/d3d8_hle.c
 
 OBJS_CPP  := $(SRCS_CPP:.cpp=.o)
 OBJS_C    := $(SRCS_C:.c=.o)

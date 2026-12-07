@@ -11,6 +11,7 @@
 #include "cpu_interp.h"
 #include "export_resolver.h"
 #include "xboxkrnl_ordinals.h"
+#include "d3d8_hle.h"
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,6 +41,9 @@ int kernel_init(void)
     ps3Log("[KERNEL] Dump stats...");
     export_resolver_dump_stats(&g_export_resolver);
     ps3Log("[KERNEL] Export resolver listo");
+    
+    /* Inicializar D3D8 HLE */
+    d3d8_hle_init();
     
     /* Reservar heap para VirtualAlloc (16 MB) */
     g_kernel.heap_size = 16 * 1024 * 1024;

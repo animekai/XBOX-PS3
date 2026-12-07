@@ -84,6 +84,9 @@ uint32_t xbox_core_get_cycles(xbox_core_t *core);
 uint32_t xbox_core_get_eip(xbox_core_t *core);
 uint32_t xbox_core_get_entry_point(xbox_core_t *core);
 
+/* Verifica si CPU se detuvo (halt) */
+int xbox_core_is_halted(xbox_core_t *core);
+
 /* Reinicia emulador (soft reset) */
 void xbox_core_reset(xbox_core_t *core);
 

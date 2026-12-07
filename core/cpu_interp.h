@@ -49,9 +49,12 @@ typedef struct {
     uint32_t eip;            /* Instruction pointer */
     uint32_t eflags;         /* Flags register */
     uint32_t seg_cs, seg_ds, seg_es, seg_fs, seg_gs, seg_ss; /* Segment registers */
+    uint32_t fs_base, gs_base; /* bases reales (FS -> KPCR en Xbox) */
     
-    /* FPU/SSE state (simplificado para Fase 1) */
-    uint8_t  fpu_stack[8][10]; /* 80-bit extended precision */
+    /* FPU x87 (software, precisión double) */
+    double   fpu_regs[8];      /* ST(0)..ST(7) lógicos                    */
+    uint8_t  fpu_valid[8];     /* 1 = registro ocupado                     */
+    int      fpu_top;          /* índice físico de ST(0)                   */
     uint16_t fpu_cw, fpu_sw, fpu_tag;
     uint32_t fpu_ip, fpu_dp;
     uint16_t fpu_opcode;
@@ -63,6 +66,9 @@ typedef struct {
     int exception;           /* Excepción pendiente */
     uint32_t exception_vector;
     uint32_t exception_error_code;
+    
+    /* Runaway detection */
+    uint32_t unmapped_instructions;  /* Instrucciones consecutivas sin mapear */
     
     /* Paginación (CR0, CR3) - simplificado */
     uint32_t cr0, cr2, cr3, cr4;

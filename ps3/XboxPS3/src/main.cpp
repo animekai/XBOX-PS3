@@ -235,11 +235,15 @@ static int emu_load_game(const char *path) {
     ps3Log("[EMU] === INICIO CARGA JUEGO ===");
     ps3LogFlush();
     
-    if (!g_core) {
-        ps3Log("[EMU] Inicializando core...");
-        ps3LogFlush();
-        emu_init();
+    /* Siempre destruir core anterior antes de cargar uno nuevo */
+    if (g_core) {
+        emu_shutdown();
     }
+    
+    ps3Log("[EMU] Inicializando core...");
+    ps3LogFlush();
+    emu_init();
+    
     if (!g_core) {
         ps3Log("[EMU] ERROR: g_core es NULL tras emu_init");
         ps3LogFlush();
@@ -293,18 +297,53 @@ static void emu_run_frame(void) {
     if (cur_l2r2 && !prev_l2r2) {
         g_safe_mode = !g_safe_mode;
         g_fake_boot = g_safe_mode;
-        ps3Log("[EMU] Safe mode: %s (fake boot: %s)", g_safe_mode ? "ON" : "OFF", g_fake_boot ? "ON" : "OFF");
+        ps3Log("[TELEMETRY] L2+R2 pressed -> Safe mode: %s (fake boot: %s)", g_safe_mode ? "ON" : "OFF", g_fake_boot ? "ON" : "OFF");
         ps3LogFlush();
     }
     prev_l2r2 = cur_l2r2;
     
     /* O (Circle) = salir de emulación si está en modo fake boot */
     if (g_fake_boot && g_pdata.BTN_CIRCLE) {
-        ps3Log("[EMU] Salida fake boot (Circle)");
+        ps3Log("[TELEMETRY] Circle pressed in fake boot -> exit");
         ps3LogFlush();
         emu_shutdown();
         return;
     }
+    
+    /* Track button presses for telemetry */
+    static uint32_t prev_buttons = 0;
+    uint32_t cur_buttons = 0;
+    if (g_pdata.BTN_UP)       cur_buttons |= 1u << 0;
+    if (g_pdata.BTN_DOWN)     cur_buttons |= 1u << 1;
+    if (g_pdata.BTN_LEFT)     cur_buttons |= 1u << 2;
+    if (g_pdata.BTN_RIGHT)    cur_buttons |= 1u << 3;
+    if (g_pdata.BTN_CROSS)    cur_buttons |= 1u << 4;
+    if (g_pdata.BTN_CIRCLE)   cur_buttons |= 1u << 5;
+    if (g_pdata.BTN_TRIANGLE) cur_buttons |= 1u << 6;
+    if (g_pdata.BTN_SQUARE)   cur_buttons |= 1u << 7;
+    if (g_pdata.BTN_L1)       cur_buttons |= 1u << 8;
+    if (g_pdata.BTN_R1)       cur_buttons |= 1u << 9;
+    if (g_pdata.BTN_START)    cur_buttons |= 1u << 10;
+    if (g_pdata.BTN_SELECT)   cur_buttons |= 1u << 11;
+    if (g_pdata.BTN_L2)       cur_buttons |= 1u << 12;
+    if (g_pdata.BTN_R2)       cur_buttons |= 1u << 13;
+    if (g_pdata.BTN_L3)       cur_buttons |= 1u << 14;
+    if (g_pdata.BTN_R3)       cur_buttons |= 1u << 15;
+    
+    uint32_t press = cur_buttons & ~prev_buttons;
+    uint32_t release = prev_buttons & ~cur_buttons;
+    if (press) {
+        ps3Log("[TELEMETRY] Press: 0x%04X (UP=%d DOWN=%d LEFT=%d RIGHT=%d CROSS=%d CIRCLE=%d TRI=%d SQ=%d L1=%d R1=%d START=%d SEL=%d L2=%d R2=%d L3=%d R3=%d)",
+               press,
+               press & 1, press & 2, press & 4, press & 8, press & 16, press & 32, press & 64, press & 128,
+               press & 256, press & 512, press & 1024, press & 2048, press & 4096, press & 8192, press & 16384, press & 32768);
+        ps3LogFlush();
+    }
+    if (release) {
+        ps3Log("[TELEMETRY] Release: 0x%04X", release);
+        ps3LogFlush();
+    }
+    prev_buttons = cur_buttons;
     
     /* Mapear input PS3 -> Xbox */
     g_input.buttons = 0;
@@ -386,21 +425,42 @@ static void emu_run_frame(void) {
     
     xbox_core_set_input(g_core, &g_input);
     
+    /* Si la CPU se detuvo (runaway/halt), congelar la imagen en vez de volver
+     * al dashboard: el usuario puede salir con START+SELECT. */
+    static int halt_logged = 0;
+    if (xbox_core_is_halted(g_core)) {
+        if (!halt_logged) {
+            halt_logged = 1;
+            ps3Log("[EMU] CPU detenida (halt); imagen congelada. START+SELECT para salir.");
+            ps3LogFlush();
+        }
+        return;
+    }
+    halt_logged = 0;
+
     /* Ejecutar frame con watchdog */
-    ps3Log("[EMU] Ejecutando frame %u (CPU run)...", g_emu_frames + 1);
-    ps3LogFlush();
+    static uint32_t run_log_counter = 0;
+    int log_this = ((run_log_counter++ % 60) == 0);
+    if (log_this) {
+        ps3Log("[EMU] Ejecutando frame %u (CPU run)...", g_emu_frames + 1);
+        ps3LogFlush();
+    }
     
     xbox_core_run_frame(g_core, 2000000);
     
     uint32_t cycles = g_core ? xbox_core_get_cycles(g_core) : 0;
-    ps3Log("[EMU] Frame %u completado, ciclos: %u", g_emu_frames + 1, cycles);
-    ps3LogFlush();
+    if (log_this) {
+        ps3Log("[EMU] Frame %u completado, ciclos: %u", g_emu_frames + 1, cycles);
+        ps3LogFlush();
+    }
     
     /* Obtener framebuffer */
     if (xbox_core_get_framebuffer(g_core, &g_frame) == 0) {
         g_emu_frames++;
-        ps3Log("[EMU] Framebuffer OK, frames totales: %u", g_emu_frames);
-        ps3LogFlush();
+        if (log_this) {
+            ps3Log("[EMU] Framebuffer OK, frames totales: %u", g_emu_frames);
+            ps3LogFlush();
+        }
     } else {
         ps3Log("[EMU] ERROR: xbox_core_get_framebuffer fallo");
         ps3LogFlush();

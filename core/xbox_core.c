@@ -26,8 +26,8 @@ struct xbox_core {
     uint64_t total_cycles;
 };
 
-/* Dirección del framebuffer en memoria Xbox (VRAM) */
-#define XBOX_FRAMEBUFFER_ADDR 0xFD000000
+/* Dirección del framebuffer en memoria Xbox (VRAM) - al final de los 64MB */
+#define XBOX_FRAMEBUFFER_ADDR (XBOX_RAM_SIZE - XBOX_FRAMEBUFFER_SIZE)
 #define XBOX_FRAMEBUFFER_SIZE (640 * 480 * 4)
 
 xbox_core_t *xbox_core_create(const xbox_core_config_t *config)
@@ -90,16 +90,41 @@ void xbox_core_destroy(xbox_core_t *core)
     free(core);
 }
 
+/* Prepara la CPU para arrancar la imagen recién cargada. */
+static void xbox_core_prepare_cpu(xbox_core_t *core)
+{
+    uint32_t entry = xbe_get_entry_point(&core->xbe);
+
+    cpu_init(&core->cpu);
+    cpu_set_eip(&core->cpu, entry);
+
+    /* Pila de huésped: 1 MB cerca del final de la RAM de 64 MB. La RAM ya
+     * está a cero; el rango se usa directamente vía vm_translate. */
+    uint32_t stack_top = 0x03FFF000u;
+    cpu_set_reg(&core->cpu, REG_ESP, stack_top);
+    cpu_set_reg(&core->cpu, REG_EBP, stack_top);
+
+    core->total_cycles = 0;
+    core->frames_rendered = 0;
+
+    ps3Log("[EMU] CPU preparada: EIP=0x%08X ESP=0x%08X", entry, stack_top);
+    ps3LogFlush();
+}
+
 int xbox_core_load_xbe(xbox_core_t *core, const char *path)
 {
     if (!core || !path) return -1;
-    return xbe_load_from_file(&core->xbe, path);
+    int ret = xbe_load_from_file(&core->xbe, path);
+    if (ret == 0) xbox_core_prepare_cpu(core);
+    return ret;
 }
 
 int xbox_core_load_xbe_buffer(xbox_core_t *core, const uint8_t *buf, size_t size)
 {
     if (!core || !buf) return -1;
-    return xbe_load_from_buffer(&core->xbe, buf, size);
+    int ret = xbe_load_from_buffer(&core->xbe, buf, size);
+    if (ret == 0) xbox_core_prepare_cpu(core);
+    return ret;
 }
 
 int xbox_core_run_frame(xbox_core_t *core, uint32_t max_cycles)
@@ -193,4 +218,9 @@ uint32_t xbox_core_get_eip(xbox_core_t *core)
 uint32_t xbox_core_get_entry_point(xbox_core_t *core)
 {
     return core ? xbe_get_entry_point(&core->xbe) : 0;
+}
+
+int xbox_core_is_halted(xbox_core_t *core)
+{
+    return core ? core->cpu.halt : 0;
 }

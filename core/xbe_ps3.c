@@ -8,16 +8,20 @@
 #include "xbe_ps3.h"
 #include "vm_ps3.h"
 #include "ps3_log.h"
+#include "hle_kernel_exports.h"
+#include "kernel_ps3/d3d8_hle.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include <malloc.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <ctype.h>
 
-/* Forward declarations - defined in this file */
+/* Forward declarations */
 int detect_xiso_magic(const char *path);
 int detect_extract_xiso_magic(const char *path);
 long detect_extract_xiso_magic_offset(const char *path);
@@ -26,8 +30,20 @@ int xbe_load_from_file_direct(xbe_context_t *ctx, const char *path);
 int xbe_extract_from_iso_at_offset(const char *path, uint8_t **out_buf, size_t *out_size, uint32_t offset);
 int xbe_extract_from_iso_at_offset_with_xiso(const char *path, uint8_t **out_buf, size_t *out_size, uint32_t xiso_offset);
 int scan_and_load_xbe(xbe_context_t *ctx, const char *path);
-int xbe_load_from_file_direct(xbe_context_t *ctx, const char *path);
-int xbe_extract_from_iso(const char *iso_path, uint8_t **out_buf, size_t *out_size);
+int parse_xiso_filesystem(FILE *f, void *hdr, const char *target_name, uint32_t *out_offset, uint32_t *out_size);
+
+/* XDVDFS structures (private to this file) */
+typedef struct {
+    uint64_t part_offset;
+    uint32_t root_sector;
+    uint32_t root_size;
+    uint64_t root_offset;
+} xdvdfs_info_t;
+
+static int xdvdfs_read_volume_descriptor(FILE *f, xdvdfs_info_t *info);
+static int xdvdfs_find_file(FILE *f, const xdvdfs_info_t *info, const char *target_name,
+                           uint64_t *out_offset, uint32_t *out_size);
+static int xdvdfs_extract_default_xbe(const char *path, uint8_t **out_buf, size_t *out_size);
 
 /* ============================================================
  * Helpers de lectura LE desde buffer
@@ -49,27 +65,6 @@ static inline uint16_t le16_from_guest(uint32_t guest_va) {
     return vm_read16(guest_va);
 }
 
-/* ============================================================
- * XISO structures (para extracción de default.xbe)
- * ============================================================ */
-typedef struct {
-    uint32_t magic;           /* "XISO" o "xiso!" */
-    uint32_t header_size;     /* Tamaño del header XISO */
-    uint32_t data_offset;     /* Offset a los datos */
-    uint32_t root_dir_offset; /* Offset al directorio raíz */
-    uint32_t root_dir_size;   /* Tamaño del directorio raíz */
-    uint8_t  padding[0x100 - 0x14];
-} xiso_header_t;
-
-/* Entrada de directorio XISO */
-typedef struct {
-    uint32_t name_offset;
-    uint32_t data_offset;
-    uint32_t data_size;
-    uint32_t flags;
-    uint32_t name_size;
-} xiso_dir_entry_t;
-
 static inline const char *read_cstring_from_guest(uint32_t guest_va) {
     static char buf[256];
     uint8_t *p = (uint8_t *)vm_translate(guest_va);
@@ -84,485 +79,324 @@ static inline const char *read_cstring_from_guest(uint32_t guest_va) {
 }
 
 /* ============================================================
- * Parsing de cabecera XBE desde buffer host (archivo crudo)
- * ============================================================ */
-static int parse_xbe_header(const uint8_t *buf, size_t size, xbe_header_t *hdr)
-{
-    if (size < 0x178) return -1; /* Tamaño mínimo cabecera */
+ * XDVDFS: sector size y offset del volume descriptor.
+ * El VD está en el sector 32 de la partición de juego (no del archivo completo).
+ * Para XISO, la partición empieza en offset 0, así que VD está en sector 32 = 0x10000.
+ * Para dumps ISO completos, la partición puede estar en offsets XGD1/2/3. */
+#define XDVDFS_SECTOR_SIZE      2048
+#define XDVDFS_VD_PART_SECTOR   32
+#define XDVDFS_VD_MAGIC         "MICROSOFT*XBOX*MEDIA"
+#define XDVDFS_VD_MAGIC_LEN     20
 
-    if (le32(buf) != XBE_MAGIC) return -1;
+/* Offsets en el Volume Descriptor XDVDFS (little-endian) - dentro del sector de 2048 bytes */
+#define XDVDFS_VD_ROOT_SECTOR   20
+#define XDVDFS_VD_ROOT_SIZE     24
 
-    memset(hdr, 0, sizeof(xbe_header_t));
-    hdr->magic = le32(buf);
-    memcpy(hdr->digital_sig, buf + 0x04, 256);
+/* Offsets en la entrada de directorio XDVDFS */
+#define XDVDFS_DIR_LEFT         0x00
+#define XDVDFS_DIR_RIGHT        0x02
+#define XDVDFS_DIR_SECTOR       0x04
+#define XDVDFS_DIR_SIZE         0x08
+#define XDVDFS_DIR_ATTRS        0x0C
+#define XDVDFS_DIR_NAMELEN      0x0D
+#define XDVDFS_DIR_NAME         0x0E
 
-    /* Offsets en la cabecera (little-endian) */
-    hdr->base_addr           = le32(buf + 0x104);
-    hdr->size_of_headers     = le32(buf + 0x108);
-    hdr->size_of_image       = le32(buf + 0x10C);
-    hdr->size_of_image_committed = le32(buf + 0x110);
-    hdr->entry_point         = le32(buf + 0x114);
-    hdr->tls_addr            = le32(buf + 0x118);
-    hdr->tls_size            = le32(buf + 0x11C);
-    hdr->pe_stack_commit     = le32(buf + 0x120);
-    hdr->pe_heap_reserve     = le32(buf + 0x124);
-    hdr->pe_heap_commit      = le32(buf + 0x128);
-    hdr->pe_base_addr        = le32(buf + 0x12C);
-    hdr->pe_size_of_image    = le32(buf + 0x130);
-    hdr->pe_checksum         = le32(buf + 0x134);
-    hdr->timestamp           = le32(buf + 0x138);
-    hdr->cert_addr           = le32(buf + 0x13C);
-    hdr->num_sections        = le32(buf + 0x140);
-    hdr->sections_addr       = le32(buf + 0x144);
-    hdr->num_libraries       = le32(buf + 0x148);
-    hdr->libraries_addr      = le32(buf + 0x14C);
-    hdr->kernel_thunk_addr   = le32(buf + 0x150);
-
-    /* Validaciones básicas */
-    if (hdr->num_sections > XBE_MAX_SECTIONS) return -1;
-    if (hdr->num_libraries > XBE_MAX_LIBRARIES) return -1;
-    if (hdr->base_addr < 0x00010000) return -1; /* Debe estar en rango usuario */
-
-    return 0;
-}
+/* Offsets de particiones Xbox conocidas en dumps ISO completos */
+static const uint64_t xbox_partition_offsets[] = {
+    0x00000000,      /* XISO / partición directa */
+    0x18300000,      /* XGD1 (capa 0 DVD-9) */
+    0x0FD90000,      /* XGD2 (capa 1 DVD-9) */
+    0x02080000,      /* XGD3 (DVD-5) */
+};
 
 /* ============================================================
- * Parsing de secciones (desde buffer host)
+ * XDVDFS Parser - Xbox ISO filesystem real (reemplaza XISO falso)
+ * Volume descriptor en sector 32 de la partición (0x10000 para XISO)
  * ============================================================ */
-static void parse_sections(const uint8_t *buf, xbe_header_t *hdr)
+
+static int xdvdfs_read_volume_descriptor(FILE *f, xdvdfs_info_t *info)
 {
-    if (!hdr->sections_addr || !hdr->num_sections) return;
+    if (!f || !info) return -1;
 
-    uint32_t sections_va = hdr->sections_addr;
-    hdr->sections = calloc(hdr->num_sections, sizeof(xbe_section_t));
-    if (!hdr->sections) return;
+    for (size_t pi = 0; pi < sizeof(xbox_partition_offsets) / sizeof(xbox_partition_offsets[0]); pi++) {
+        uint64_t part_off = xbox_partition_offsets[pi];
+        uint64_t vd_offset = part_off + (uint64_t)XDVDFS_VD_PART_SECTOR * XDVDFS_SECTOR_SIZE;
 
-    for (uint32_t i = 0; i < hdr->num_sections; i++) {
-        uint32_t sec_va = sections_va + i * 32;
-        xbe_section_t *sec = &hdr->sections[i];
+        ps3Log("[XDVDFS] Trying partition 0x%llX, VD at 0x%llX", (unsigned long long)part_off, (unsigned long long)vd_offset);
 
-        sec->flags        = le32_from_guest(sec_va + 0x00);
-        sec->virtual_addr = le32_from_guest(sec_va + 0x04);
-        sec->virtual_size = le32_from_guest(sec_va + 0x08);
-        sec->raw_addr     = le32_from_guest(sec_va + 0x0C);
-        sec->raw_size     = le32_from_guest(sec_va + 0x10);
-        sec->name_addr    = le32_from_guest(sec_va + 0x14);
-        sec->name_size    = le32_from_guest(sec_va + 0x18);
-        sec->reserved     = le32_from_guest(sec_va + 0x1C);
+        fseek(f, vd_offset, SEEK_SET);
+        uint8_t vd[2048];
+        if (fread(vd, 1, 2048, f) != 2048) continue;
+
+        if (memcmp(vd, XDVDFS_VD_MAGIC, XDVDFS_VD_MAGIC_LEN) != 0) continue;
+        if (memcmp(vd + 0x7EC, XDVDFS_VD_MAGIC, XDVDFS_VD_MAGIC_LEN) != 0) continue;
+
+        info->root_sector = le32(vd + XDVDFS_VD_ROOT_SECTOR);
+        info->root_size   = le32(vd + XDVDFS_VD_ROOT_SIZE);
+        info->root_offset = part_off + (uint64_t)info->root_sector * XDVDFS_SECTOR_SIZE;
+        info->part_offset = part_off;
+
+        ps3Log("[XDVDFS] VD OK en partición 0x%llX: root_sector=%u, root_size=0x%X, root_offset=0x%llX",
+               (unsigned long long)part_off, info->root_sector, info->root_size, (unsigned long long)info->root_offset);
+        return 0;
     }
+
+    ps3Log("[XDVDFS] No valid XDVDFS in any known partition");
+    return -1;
 }
 
-/* ============================================================
- * Parsing de librerías importadas
- * ============================================================ */
-static void parse_libraries(const uint8_t *buf, xbe_header_t *hdr)
+static bool xdvdfs_entry_ok(const uint8_t *dir, uint32_t size, uint32_t off)
 {
-    if (!hdr->libraries_addr || !hdr->num_libraries) return;
+    if (off + 14 > size) return false;
+    const uint8_t *e = dir + off;
+    if (le16(e) == 0xFFFF && le16(e + 2) == 0xFFFF) return false;
+    return e[13] && off + 14u + e[13] <= size;
+}
 
-    uint32_t libs_va = hdr->libraries_addr;
-    hdr->libraries = calloc(hdr->num_libraries, sizeof(xbe_library_t));
-    hdr->library_names = calloc(hdr->num_libraries, sizeof(char *));
-    if (!hdr->libraries || !hdr->library_names) return;
+static bool xdvdfs_name_match(const uint8_t *name_ascii, uint8_t namelen, const char *target)
+{
+    for (int i = 0; i < namelen; i++) {
+        char c = name_ascii[i];
+        char tc = target[i];
+        if (!tc) return false;
+        if (tolower((unsigned char)c) != tolower((unsigned char)tc)) return false;
+    }
+    return target[namelen] == '\0';
+}
 
-    uint32_t total_imports = 0;
+static int xdvdfs_find_file(FILE *f, const xdvdfs_info_t *info, const char *target_name,
+                           uint64_t *out_offset, uint32_t *out_size)
+{
+    if (!f || !info || !target_name) return -1;
 
-    for (uint32_t i = 0; i < hdr->num_libraries; i++) {
-        uint32_t lib_va = libs_va + i * 16;
-        xbe_library_t *lib = &hdr->libraries[i];
+    uint8_t *dir_buf = malloc(info->root_size);
+    if (!dir_buf) return -1;
 
-        lib->name_addr        = le32_from_guest(lib_va + 0x00);
-        lib->timestamp        = le32_from_guest(lib_va + 0x04);
-        lib->import_table_addr = le32_from_guest(lib_va + 0x08);
-        lib->import_count     = le32_from_guest(lib_va + 0x0C);
+    fseek(f, info->root_offset, SEEK_SET);
+    size_t read = fread(dir_buf, 1, info->root_size, f);
+    if (read != info->root_size) {
+        free(dir_buf);
+        return -1;
+    }
 
-        /* Leer nombre de la DLL */
-        const char *name = read_cstring_from_guest(lib->name_addr);
-        if (name) {
-            hdr->library_names[i] = strdup(name);
+    uint32_t slots = info->root_size / 4 + 1;
+    uint8_t *seen = calloc((slots + 7) / 8, 1);
+    uint32_t *stack = malloc(sizeof(*stack) * (info->root_size / 4 + 2));
+    if (!seen || !stack) {
+        free(seen);
+        free(stack);
+        free(dir_buf);
+        return -1;
+    }
+
+#define SEEN(o) (seen[(o) / 4 / 8] & (1u << ((o) / 4 % 8)))
+#define MARK(o) (seen[(o) / 4 / 8] |= (uint8_t)(1u << ((o) / 4 % 8)))
+
+    bool hit = false;
+    unsigned sp = 0;
+    uint32_t cur = 0;
+    bool more = xdvdfs_entry_ok(dir_buf, info->root_size, 0);
+
+    while (!hit && (more || sp)) {
+        while (more && !SEEN(cur)) {
+            MARK(cur);
+            stack[sp++] = cur;
+            uint16_t left = le16(dir_buf + cur);
+            more = left && left != 0xFFFF && xdvdfs_entry_ok(dir_buf, info->root_size, left * 4u);
+            cur = left * 4u;
+        }
+        if (!sp) break;
+
+        uint32_t off = stack[--sp];
+        const uint8_t *entry = dir_buf + off;
+
+        uint8_t attrs = entry[XDVDFS_DIR_ATTRS];
+        uint8_t namelen = entry[XDVDFS_DIR_NAMELEN];
+        uint8_t *name_ptr = entry + XDVDFS_DIR_NAME;
+
+        if (!(attrs & 0x10)) {
+            if (xdvdfs_name_match(name_ptr, namelen, target_name)) {
+                uint32_t sector = le32(entry + XDVDFS_DIR_SECTOR);
+                uint32_t size = le32(entry + XDVDFS_DIR_SIZE);
+                *out_offset = info->part_offset + (uint64_t)sector * XDVDFS_SECTOR_SIZE;
+                *out_size = size;
+                hit = true;
+                ps3Log("[XDVDFS] Encontrado '%s': sector=%u, offset=0x%llX, size=0x%X",
+                       target_name, sector, (unsigned long long)*out_offset, *out_size);
+            }
         }
 
-        total_imports += lib->import_count;
+        uint16_t right = le16(entry + XDVDFS_DIR_RIGHT);
+        more = right && right != 0xFFFF && xdvdfs_entry_ok(dir_buf, info->root_size, right * 4u);
+        cur = right * 4u;
     }
-    hdr->import_count = total_imports;
-}
 
-/* ============================================================
- * Resolución de imports (kernel thunks)
- * ============================================================ */
-static void resolve_imports(xbe_header_t *hdr)
-{
-    if (!hdr->import_count) return;
+    for (uint32_t off = 0; !hit && off + 14 <= info->root_size;) {
+        if (XDVDFS_SECTOR_SIZE - off % XDVDFS_SECTOR_SIZE < 14 || !xdvdfs_entry_ok(dir_buf, info->root_size, off)) {
+            off = (off / XDVDFS_SECTOR_SIZE + 1) * XDVDFS_SECTOR_SIZE;
+            continue;
+        }
+        if (!SEEN(off)) {
+            MARK(off);
+            const uint8_t *entry = dir_buf + off;
+            uint8_t attrs = entry[XDVDFS_DIR_ATTRS];
+            uint8_t namelen = entry[XDVDFS_DIR_NAMELEN];
+            uint8_t *name_ptr = entry + XDVDFS_DIR_NAME;
 
-    hdr->imports = calloc(hdr->import_count, sizeof(xbe_import_t));
-    if (!hdr->imports) return;
-
-    uint32_t idx = 0;
-    for (uint32_t i = 0; i < hdr->num_libraries; i++) {
-        xbe_library_t *lib = &hdr->libraries[i];
-        if (!lib->import_table_addr) continue;
-
-        for (uint32_t j = 0; j < lib->import_count && idx < hdr->import_count; j++) {
-            uint32_t imp_va = lib->import_table_addr + j * 12;
-            xbe_import_t *imp = &hdr->imports[idx++];
-            imp->ordinal = le32_from_guest(imp_va + 0x00);
-            imp->hint = le32_from_guest(imp_va + 0x04);
-            imp->name_addr = le32_from_guest(imp_va + 0x08);
+            if (!(attrs & 0x10)) {
+                if (xdvdfs_name_match(name_ptr, namelen, target_name)) {
+                    uint32_t sector = le32(entry + XDVDFS_DIR_SECTOR);
+                    uint32_t size = le32(entry + XDVDFS_DIR_SIZE);
+                    *out_offset = info->part_offset + (uint64_t)sector * XDVDFS_SECTOR_SIZE;
+                    *out_size = size;
+                    hit = true;
+                    ps3Log("[XDVDFS] Encontrado (linear) '%s': sector=%u, offset=0x%llX, size=0x%X",
+                           target_name, sector, (unsigned long long)*out_offset, *out_size);
+                }
+            }
+            off += (14u + entry[XDVDFS_DIR_NAMELEN] + 3u) & ~3u;
+        } else {
+            const uint8_t *entry = dir_buf + off;
+            uint8_t namelen = entry[XDVDFS_DIR_NAMELEN];
+            off += (14u + namelen + 3u) & ~3u;
         }
     }
+
+#undef SEEN
+#undef MARK
+
+    free(seen);
+    free(stack);
+    free(dir_buf);
+    return hit ? 0 : -1;
 }
 
-/* ============================================================
- * Mapeo de secciones en VM
- * ============================================================ */
-static int map_sections_to_vm(const uint8_t *buf, size_t buf_size, xbe_header_t *hdr)
+static int xdvdfs_extract_default_xbe(const char *path, uint8_t **out_buf, size_t *out_size)
 {
-    for (uint32_t i = 0; i < hdr->num_sections; i++) {
-        xbe_section_t *sec = &hdr->sections[i];
-        if (sec->raw_size == 0) continue;
+    ps3Log("[XDVDFS] extract_default_xbe: %s", path);
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
 
-        if (sec->raw_addr + sec->raw_size > buf_size) {
-            return -1; /* Sección fuera del buffer */
-        }
+    xdvdfs_info_t info;
+    if (xdvdfs_read_volume_descriptor(f, &info) != 0) {
+        ps3Log("[XDVDFS] No valid XDVDFS");
+        fclose(f);
+        return -1;
+    }
+    ps3Log("[XDVDFS] VD OK, part_off=0x%llX root_off=0x%llX root_sz=0x%X",
+           (unsigned long long)info.part_offset, (unsigned long long)info.root_offset, info.root_size);
 
-        const uint8_t *src = buf + sec->raw_addr;
-        int flags = VM_READ;
-        if (sec->flags & XBE_SECTION_WRITABLE) flags |= VM_WRITE;
-        if (sec->flags & XBE_SECTION_EXECUTABLE) flags |= VM_EXEC;
-
-        if (vm_map_section(sec->virtual_addr, src, sec->raw_size, flags) != 0) {
+    uint64_t xbe_offset = 0;
+    uint32_t xbe_size = 0;
+    ps3Log("[XDVDFS] Searching for default.xbe...");
+    if (xdvdfs_find_file(f, &info, "default.xbe", &xbe_offset, &xbe_size) != 0) {
+        ps3Log("[XDVDFS] default.xbe not found, trying DEFAULT.XBE...");
+        if (xdvdfs_find_file(f, &info, "DEFAULT.XBE", &xbe_offset, &xbe_size) != 0) {
+            ps3Log("[XDVDFS] DEFAULT.XBE not found either");
+            fclose(f);
             return -1;
         }
-
-        /* Zero-fill si virtual_size > raw_size (BSS) */
-        if (sec->virtual_size > sec->raw_size) {
-            uint32_t bss_start = sec->virtual_addr + sec->raw_size;
-            size_t bss_size = sec->virtual_size - sec->raw_size;
-            uint8_t *dst = (uint8_t *)vm_translate(bss_start);
-            if (dst) memset(dst, 0, bss_size);
-        }
     }
+    ps3Log("[XDVDFS] Found at offset=0x%llX size=0x%X", (unsigned long long)xbe_offset, xbe_size);
+
+    ps3Log("[XDVDFS] Reading XBE (%u bytes)...", xbe_size);
+    uint8_t *buf = malloc(xbe_size);
+    if (!buf) { ps3Log("[XDVDFS] malloc failed"); fclose(f); return -1; }
+
+    fseek(f, (long)xbe_offset, SEEK_SET);
+    size_t read = fread(buf, 1, xbe_size, f);
+    fclose(f);
+
+    if (read != xbe_size) {
+        ps3Log("[XDVDFS] read failed: %zu != %u", read, xbe_size);
+        free(buf);
+        return -1;
+    }
+
+    if (le32(buf) != XBE_MAGIC) {
+        ps3Log("[XDVDFS] XBE magic invalid: 0x%08X", le32(buf));
+        free(buf);
+        return -1;
+    }
+
+    ps3Log("[XDVDFS] XBE magic OK, returning buffer");
+    *out_buf = buf;
+    *out_size = xbe_size;
     return 0;
 }
 
 /* ============================================================
- * API pública
+ * Carga XBE desde archivo (XBE directo, XDVDFS, ISO, carpeta)
  * ============================================================ */
-void xbe_context_init(xbe_context_t *ctx)
-{
-    memset(ctx, 0, sizeof(xbe_context_t));
-}
-
-int xbe_load_from_buffer(xbe_context_t *ctx, const uint8_t *buf, size_t size)
-{
-    if (!ctx || !buf) return -1;
-    xbe_free(ctx);
-    xbe_context_init(ctx);
-
-    if (xbe_is_valid(buf, size) != 0) return -1;
-
-    /* Parsear cabecera */
-    if (parse_xbe_header(buf, size, &ctx->header) != 0) return -1;
-
-    /* Mapear secciones en VM (necesita VM inicializada) */
-    if (!vm_get_base_ptr()) {
-        if (vm_init() != 0) return -1;
-    }
-    if (map_sections_to_vm(buf, size, &ctx->header) != 0) return -1;
-
-    /* Parsear secciones, librerías, imports (desde VM ya mapeada) */
-    parse_sections(buf, &ctx->header);
-
-    /* Parsear secciones, librerías, imports (desde VM ya mapeada) */
-    parse_libraries(buf, &ctx->header);
-    resolve_imports(&ctx->header);
-
-    ctx->entry_point = ctx->header.entry_point;
-    ctx->loaded = 1;
-    return 0;
-}
-
 int xbe_load_from_file(xbe_context_t *ctx, const char *path)
 {
-    if (!path) return -1;
+    ps3Log("[XBE] xbe_load_from_file: %s", path);
+    if (!ctx || !path) return -1;
 
-    ps3Log("[XBE] Cargando archivo: %s", path);
-
-    /* Primero verificar si es directorio con default.xbe */
-    struct stat st;
-    if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
-        ps3Log("[XBE] Directorio detectado, buscando default.xbe...");
-        ps3LogFlush();
-        char xbe_path[1024];
-        snprintf(xbe_path, sizeof(xbe_path), "%s/default.xbe", path);
-        if (stat(xbe_path, &st) == 0 && S_ISREG(st.st_mode)) {
-            ps3Log("[XBE] Encontrado default.xbe en directorio");
-            ps3LogFlush();
-            return xbe_load_from_file_direct(ctx, xbe_path);
-        }
-        ps3Log("[XBE] ERROR: default.xbe no encontrado en directorio");
-        return -1;
-    }
-
-    /* Primero verificar si es XBE directo (leer magic en offset 0) */
     FILE *f = fopen(path, "rb");
-    if (!f) {
-        ps3Log("[XBE] ERROR: No se puede abrir %s", path);
-        return -1;
-    }
+    if (!f) return -1;
 
     uint8_t magic[4];
     size_t read = fread(magic, 1, 4, f);
     fclose(f);
 
-    if (read == 4 && le32(magic) == XBE_MAGIC) {
-        /* Es XBE directo, cargar normalmente */
+    if (read != 4) return -1;
+
+    ps3Log("[XBE] magic=0x%08X", le32(magic));
+
+    if (le32(magic) == XBE_MAGIC) {
         ps3Log("[XBE] Detectado XBE directo (magic=0x%08X)", le32(magic));
         return xbe_load_from_file_direct(ctx, path);
     }
 
-    ps3Log("[XBE] No es XBE directo (magic=0x%08X), intentando detección flexible...", le32(magic));
-    ps3LogFlush();
-
-    /* ESTRATEGIA 1: XISO estándar (magic "XISO" en offset 0) */
-    ps3Log("[XBE] ESTRATEGIA 1: XISO estándar...");
-    ps3LogFlush();
-    if (detect_xiso_magic(path)) {
-        ps3Log("[XBE] XISO estándar detectado, extrayendo...");
-        ps3LogFlush();
+    {
         uint8_t *xbe_buf = NULL;
         size_t xbe_size = 0;
-        int ret = xbe_extract_from_iso(path, &xbe_buf, &xbe_size);
-        if (ret == 0 && xbe_buf) {
-            ps3Log("[XBE] XBE extraido de XISO estándar (%zu bytes)", xbe_size);
-            ps3LogFlush();
-            ret = xbe_load_from_buffer(ctx, xbe_buf, xbe_size);
+        if (xdvdfs_extract_default_xbe(path, &xbe_buf, &xbe_size) == 0) {
+            ps3Log("[XDVDFS] XBE extraído de XDVDFS (%zu bytes)", xbe_size);
+            int ret = xbe_load_from_buffer(ctx, xbe_buf, xbe_size);
             free(xbe_buf);
             return ret;
         }
-        ps3Log("[XBE] Falló extracción XISO estándar");
-        ps3LogFlush();
     }
 
-    /* ESTRATEGIA 2: XISO extract-xiso (magic "xiso!" en cualquier offset) */
-    ps3Log("[XBE] ESTRATEGIA 2: Formato extract-xiso...");
-    ps3LogFlush();
-    long xiso_offset = detect_extract_xiso_magic_offset(path);
-    if (xiso_offset >= 0) {
-        ps3Log("[XBE] Formato extract-xiso detectado en offset 0x%lX, parseando XISO filesystem...", xiso_offset);
-        ps3LogFlush();
-        uint8_t *xbe_buf = NULL;
-        size_t xbe_size = 0;
-        int ret = xbe_extract_from_iso_at_offset(path, &xbe_buf, &xbe_size, (uint32_t)xiso_offset);
-        if (ret == 0 && xbe_buf) {
-            ps3Log("[XBE] XBE extraido de extract-xiso (%zu bytes)", xbe_size);
-            ps3LogFlush();
-            ret = xbe_load_from_buffer(ctx, xbe_buf, xbe_size);
-            free(xbe_buf);
-            return ret;
-        }
-        ps3Log("[XBE] Falló extracción extract-xiso en offset 0x%lX", xiso_offset);
-        ps3LogFlush();
-    }
-
-    /* ESTRATEGIA 3: XISO con magic en cualquier offset (primeros 64KB) */
-    ps3Log("[XBE] ESTRATEGIA 3: XISO magic en offset variable...");
-    ps3LogFlush();
-    if (detect_xiso_magic_anywhere(path)) {
-        ps3Log("[XBE] XISO con magic en offset no estándar, extrayendo...");
-        ps3LogFlush();
-        uint8_t *xbe_buf = NULL;
-        size_t xbe_size = 0;
-        int ret = xbe_extract_from_iso(path, &xbe_buf, &xbe_size);
-        if (ret == 0 && xbe_buf) {
-            ps3Log("[XBE] XBE extraido de XISO offset variable (%zu bytes)", xbe_size);
-            ps3LogFlush();
-            ret = xbe_load_from_buffer(ctx, xbe_buf, xbe_size);
-            free(xbe_buf);
-            return ret;
-        }
-        ps3Log("[XBE] Falló extracción XISO offset variable");
-        ps3LogFlush();
-    }
-
-    /* ESTRATEGIA 4: Offsets Xbox DVD conocidos (XGD1/XGD2/XGD3) */
-    ps3Log("[XBE] ESTRATEGIA 4: Offsets Xbox DVD conocidos...");
-    ps3LogFlush();
+    ps3Log("[XBE] Probando offsets Xbox DVD conocidos...");
     static const uint32_t xbox_offsets[] = {
-        0x00000000,  /* Partición directa / XISO offset 0 */
-        0x02080000,  /* XGD3 */
-        0x0FD90000,  /* XGD2 */
-        0x18300000,  /* XGD1 */
+        0x02080000,
+        0x0FD90000,
+        0x18300000,
     };
-    
+
     for (int i = 0; i < (int)(sizeof(xbox_offsets)/sizeof(xbox_offsets[0])); i++) {
         uint32_t offset = xbox_offsets[i];
         uint8_t *xbe_buf = NULL;
         size_t xbe_size = 0;
-        int ret = xbe_extract_from_iso_at_offset(path, &xbe_buf, &xbe_size, offset);
-        if (ret == 0 && xbe_buf) {
+        if (xbe_extract_from_iso_at_offset(path, &xbe_buf, &xbe_size, offset) == 0 && xbe_buf) {
             ps3Log("[XBE] XBE encontrado en offset 0x%08X (%zu bytes)", offset, xbe_size);
-            ps3LogFlush();
-            int ret2 = xbe_load_from_buffer(ctx, xbe_buf, xbe_size);
+            int ret = xbe_load_from_buffer(ctx, xbe_buf, xbe_size);
             free(xbe_buf);
-            return ret2;
+            return ret;
         }
     }
     ps3Log("[XBE] No encontrado en offsets Xbox DVD conocidos");
-    ps3LogFlush();
 
-    /* ESTRATEGIA 5: Escaneo completo buscando magic XBE */
-    ps3Log("[XBE] ESTRATEGIA 5: Escaneo completo buscando XBE magic...");
-    ps3LogFlush();
-    if (scan_and_load_xbe(ctx, path)) {
-        return 0;
-    }
-
-    ps3Log("[XBE] ERROR: No se pudo cargar XBE de ningún formato conocido");
-    ps3LogFlush();
     return -1;
 }
 
-
-/* Detecta magic "XISO" (0x4F534958 LE) en los primeros 16KB del archivo */
-int detect_xiso_magic(const char *path)
-{
-    FILE *f = fopen(path, "rb");
-    if (!f) return 0;
-    
-    const size_t max_scan = 16384; /* 16KB - XISO magic usually at offset 0 */
-    uint8_t buf[16384];
-    size_t read = fread(buf, 1, max_scan, f);
-    fclose(f);
-    
-    if (read < 4) return 0;
-    
-    ps3Log("[XBE] Escaneando %u bytes para magic XISO...", (unsigned)read);
-    ps3Log("[XBE] Primeros 32 bytes: %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X ...",
-           buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
-           buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15]);
-    ps3LogFlush();
-    
-    /* Buscar "XISO" magic (0x4F534958 LE) */
-    for (size_t i = 0; i + 4 <= read; i += 4) {
-        if (le32(buf + i) == 0x4F534958) { /* "XISO" LE */
-            ps3Log("[XBE] Magic XISO encontrado en offset 0x%zX", i);
-            return 1;
-        }
-    }
-    ps3Log("[XBE] Magic XISO NO encontrado en primeros %u bytes", (unsigned)read);
-    return 0;
-}
-
-/* Detecta magic "xiso!" (extract-xiso format) en el archivo
- * Devuelve offset donde se encontró "xiso!" (>=0) o -1 si no encontrado */
-long detect_extract_xiso_magic_offset(const char *path)
-{
-    FILE *f = fopen(path, "rb");
-    if (!f) return -1;
-    
-    const size_t max_scan = 65536; /* 64KB */
-    uint8_t *buf = malloc(max_scan);
-    if (!buf) {
-        fclose(f);
-        return -1;
-    }
-    size_t read = fread(buf, 1, max_scan, f);
-    fclose(f);
-    
-    if (read < 8) {
-        free(buf);
-        return -1;
-    }
-    
-    ps3Log("[XBE] Escaneando %u bytes para magic extract-xiso...", (unsigned)read);
-    ps3LogFlush();
-    
-    /* Buscar "xiso!" (0x216F736978 LE) en los primeros 64KB */
-    for (size_t i = 0; i + 5 <= read; i++) {
-        if (buf[i] == 'x' && buf[i+1] == 'i' && buf[i+2] == 's' && buf[i+3] == 'o' && buf[i+4] == '!') {
-            ps3Log("[XBE] Magic extract-xiso encontrado en offset 0x%zX", i);
-            ps3LogFlush();
-            free(buf);
-            return (long)i;
-        }
-    }
-    free(buf);
-    return -1;
-}
-
-/* Wrapper de compatibilidad: solo bool */
-int detect_extract_xiso_magic(const char *path)
-{
-    return detect_extract_xiso_magic_offset(path) >= 0 ? 1 : 0;
-}
-
-/* ============================================================
- * Detecta magic "XISO" (0x4F534958 LE) en cualquier offset del archivo
- * ============================================================ */
-int detect_xiso_magic_anywhere(const char *path)
-{
-    FILE *f = fopen(path, "rb");
-    if (!f) return 0;
-    
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    
-    if (size <= 0) {
-        fclose(f);
-        return 0;
-    }
-    
-    const size_t chunk_size = 65536;
-    uint8_t *buf = malloc(chunk_size);
-    if (!buf) {
-        fclose(f);
-        return 0;
-    }
-    
-    ps3Log("[XBE] Escaneo completo buscando magic XISO...");
-    
-    int found = 0;
-    for (long offset = 0; offset < size; offset += chunk_size) {
-        size_t to_read = (size - offset > chunk_size) ? chunk_size : (size - offset);
-        fseek(f, offset, SEEK_SET);
-        size_t read = fread(buf, 1, to_read, f);
-        if (read < 4) break;
-        
-        for (size_t i = 0; i + 4 <= read; i += 4) {
-            if (le32(buf + i) == 0x4F534958) { /* "XISO" LE */
-                ps3Log("[XBE] Magic XISO encontrado en offset 0x%lX", offset + i);
-                free(buf);
-                fclose(f);
-                return 1;
-            }
-        }
-    }
-    
-    free(buf);
-    fclose(f);
-    ps3Log("[XBE] Magic XISO NO encontrado en todo el archivo");
-    return 0;
-}
-
-/* ============================================================
- * Extrae XBE desde un offset específico en el archivo
- * Si el offset tiene magic XISO/xiso!, parsea el filesystem
- * ============================================================ */
+/* Extracción genérica de XBE desde un offset (para offsets Xbox conocidos) */
 int xbe_extract_from_iso_at_offset(const char *path, uint8_t **out_buf, size_t *out_size, uint32_t offset)
 {
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
-    
+
     fseek(f, 0, SEEK_END);
     long file_size = ftell(f);
-    
+
     if (offset >= (uint32_t)file_size) {
         fclose(f);
         return -1;
     }
-    
-    /* Leer 4KB en el offset para detectar formato */
+
     fseek(f, offset, SEEK_SET);
     uint8_t header[4096];
     size_t read = fread(header, 1, sizeof(header), f);
@@ -570,19 +404,18 @@ int xbe_extract_from_iso_at_offset(const char *path, uint8_t **out_buf, size_t *
         fclose(f);
         return -1;
     }
-    
+
     uint32_t magic = le32(header);
-    
-    /* Caso 1: XBE directo en el offset */
+
     if (magic == XBE_MAGIC) {
-        ps3Log("[XBE] XBE directo encontrado en offset 0x%08X", offset);
+        ps3Log("[XBE] XBE directo en offset 0x%08X", offset);
         uint32_t image_size = le32(header + 0x10C);
         if (image_size == 0 || image_size > 100 * 1024 * 1024) {
             fclose(f);
             return -1;
         }
         if (image_size > (uint32_t)(file_size - offset)) image_size = file_size - offset;
-        
+
         uint8_t *buf = malloc(image_size);
         if (!buf) { fclose(f); return -1; }
         fseek(f, offset, SEEK_SET);
@@ -590,134 +423,20 @@ int xbe_extract_from_iso_at_offset(const char *path, uint8_t **out_buf, size_t *
         fclose(f);
         *out_buf = buf; *out_size = image_size; return 0;
     }
-    
-    /* Caso 2: XISO estándar (magic "XISO") en el offset */
-    if (magic == 0x4F534958) { /* "XISO" LE */
-        ps3Log("[XBE] XISO estándar detectado en offset 0x%08X", offset);
-        fclose(f);
-        /* Reutilizar la lógica de extracción XISO completa */
-        return xbe_extract_from_iso_at_offset_with_xiso(path, out_buf, out_size, offset);
-    }
-    
-    /* Caso 3: extract-xiso (magic "xiso!") en el offset */
-    if (header[0] == 'x' && header[1] == 'i' && header[2] == 's' && header[3] == 'o' && header[4] == '!') {
-        ps3Log("[XBE] Formato extract-xiso detectado en offset 0x%08X", offset);
-        fclose(f);
-        return xbe_extract_from_iso_at_offset_with_xiso(path, out_buf, out_size, offset);
-    }
-    
+
     fclose(f);
     return -1;
 }
 
-/* Extracción XBE desde XISO filesystem (en offset dado) */
-int xbe_extract_from_iso_at_offset_with_xiso(const char *path, uint8_t **out_buf, size_t *out_size, uint32_t xiso_offset)
-{
-    FILE *f = fopen(path, "rb");
-    if (!f) return -1;
-    
-    /* Leer header XISO */
-    fseek(f, xiso_offset, SEEK_SET);
-    uint8_t hdr_buf[256];
-    if (fread(hdr_buf, 1, 256, f) != 256) { fclose(f); return -1; }
-    
-    xiso_header_t xiso_hdr;
-    memcpy(&xiso_hdr, hdr_buf, sizeof(xiso_header_t));
-    xiso_hdr.magic = le32((uint8_t*)&xiso_hdr.magic);
-    xiso_hdr.header_size = le32((uint8_t*)&xiso_hdr.header_size);
-    xiso_hdr.data_offset = le32((uint8_t*)&xiso_hdr.data_offset);
-    xiso_hdr.root_dir_offset = le32((uint8_t*)&xiso_hdr.root_dir_offset);
-    xiso_hdr.root_dir_size = le32((uint8_t*)&xiso_hdr.root_dir_size);
-    
-    /* Offsets en XISO son relativos al inicio del archivo XISO */
-    xiso_hdr.data_offset += xiso_offset;
-    xiso_hdr.root_dir_offset += xiso_offset;
-    
-    ps3Log("[XBE] XISO: data_off=0x%X, root_off=0x%X, root_sz=0x%X", 
-           xiso_hdr.data_offset, xiso_hdr.root_dir_offset, xiso_hdr.root_dir_size);
-    
-    /* Buscar default.xbe en el filesystem XISO */
-    uint32_t xbe_offset = 0, xbe_size = 0;
-    if (parse_xiso_filesystem(f, &xiso_hdr, "default.xbe", &xbe_offset, &xbe_size) == 0) {
-        ps3Log("[XBE] Encontrado default.xbe en offset 0x%X, size=0x%X", xbe_offset, xbe_size);
-        
-        uint8_t *buf = malloc(xbe_size);
-        if (!buf) { fclose(f); return -1; }
-        
-        fseek(f, xbe_offset, SEEK_SET);
-        if (fread(buf, 1, xbe_size, f) != xbe_size) { free(buf); fclose(f); return -1; }
-        fclose(f);
-        
-        if (le32(buf) != XBE_MAGIC) { free(buf); return -1; }
-        
-        *out_buf = buf;
-        *out_size = xbe_size;
-        ps3Log("[XBE] default.xbe extraido OK (%u bytes)", xbe_size);
-        return 0;
-    }
-    
-    ps3Log("[XBE] ERROR: default.xbe no encontrado en XISO");
-    fclose(f);
-    return -1;
-}
-
-/* ============================================================
- * Escaneo completo buscando magic XBE en todo el archivo
- * Último recurso para cargar cualquier formato
- * ============================================================ */
-int scan_and_load_xbe(xbe_context_t *ctx, const char *path)
-{
-    FILE *f = fopen(path, "rb");
-    if (!f) return -1;
-    
-    fseek(f, 0, SEEK_END);
-    long file_size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    
-    if (file_size <= 0) {
-        fclose(f);
-        return -1;
-    }
-    
-    const size_t chunk_size = 65536;
-    uint8_t *buf = malloc(chunk_size);
-    if (!buf) {
-        fclose(f);
-        return -1;
-    }
-    
-    ps3Log("[XBE] Escaneo completo buscando XBE magic en %ld bytes...", file_size);
-    
-    for (long offset = 0; offset < file_size; offset += chunk_size) {
-        size_t to_read = (file_size - offset > chunk_size) ? chunk_size : (file_size - offset);
-        fseek(f, offset, SEEK_SET);
-        size_t read = fread(buf, 1, to_read, f);
-        if (read < 4) break;
-        
-        for (size_t i = 0; i + 4 <= read; i += 4) {
-            if (le32(buf + i) == XBE_MAGIC) {
-                ps3Log("[XBE] XBE magic encontrado en offset 0x%lX", offset + i);
-                free(buf);
-                fclose(f);
-                
-                /* Cargar XBE desde este offset */
-                uint8_t *xbe_buf = NULL;
-                size_t xbe_size = 0;
-                int ret = xbe_extract_from_iso_at_offset(path, &xbe_buf, &xbe_size, offset + i);
-                if (ret == 0 && xbe_buf) {
-                    int ret2 = xbe_load_from_buffer(ctx, xbe_buf, xbe_size);
-                    free(xbe_buf);
-                    return ret2;
-                }
-                return -1;
-            }
-        }
-    }
-    
-    free(buf);
-    fclose(f);
-    return -1;
-}
+/* Funciones legacy XISO (stubs para compatibilidad de API) */
+int detect_xiso_magic(const char *path) { (void)path; return 0; }
+int detect_extract_xiso_magic(const char *path) { (void)path; return 0; }
+long detect_extract_xiso_magic_offset(const char *path) { (void)path; return -1; }
+int detect_xiso_magic_anywhere(const char *path) { (void)path; return 0; }
+int xbe_extract_from_iso(const char *iso_path, uint8_t **out_buf, size_t *out_size) { (void)iso_path; (void)out_buf; (void)out_size; return -1; }
+int xbe_extract_from_iso_at_offset_with_xiso(const char *path, uint8_t **out_buf, size_t *out_size, uint32_t xiso_offset) { (void)path; (void)out_buf; (void)out_size; (void)xiso_offset; return -1; }
+int parse_xiso_filesystem(FILE *f, void *hdr, const char *target_name, uint32_t *out_offset, uint32_t *out_size) { (void)f; (void)hdr; (void)target_name; (void)out_offset; (void)out_size; return -1; }
+int scan_and_load_xbe(xbe_context_t *ctx, const char *path) { (void)ctx; (void)path; return -1; }
 
 /* Carga XBE directo desde archivo (sin extracción) */
 int xbe_load_from_file_direct(xbe_context_t *ctx, const char *path)
@@ -811,220 +530,428 @@ int xbe_get_libraries(const xbe_context_t *ctx, char **out_names, int max_libs)
 }
 
 /* ============================================================
- * Extracción de default.xbe de ISO/XISO
+ * Funciones internas para xbe_load_from_buffer
  * ============================================================ */
 
-int parse_xiso_filesystem(FILE *f, xiso_header_t *hdr, const char *target_name, uint32_t *out_offset, uint32_t *out_size)
+/* Claves de codificación del header XBE (xemu-xbe.h / xbased/hle/core/xbe.h) */
+#define XBE_ENTRY_KEY_RETAIL 0xA8FC57ABu
+#define XBE_ENTRY_KEY_DEBUG  0x94859D4Bu
+#define XBE_THUNK_KEY_RETAIL 0x5B6D40B6u
+#define XBE_THUNK_KEY_DEBUG  0xEFB1F152u
+
+/* Offsets REALES del header XBE (struct xbe_header de xemu, packed).
+ * Verificados contra el XBE de prueba:
+ *   0x11C=25 secciones, 0x120=0x10348, 0x128 entry encode, 0x158 thunk encode,
+ *   0x160=7 librerías, 0x164=0x109A8. */
+static int parse_xbe_header(const uint8_t *buf, size_t size, xbe_header_t *hdr)
 {
-    if (!f || !hdr || !target_name) return -1;
-    
-    /* Leer directorio raíz */
-    fseek(f, hdr->root_dir_offset, SEEK_SET);
-    uint8_t *dir_buf = malloc(hdr->root_dir_size);
-    if (!dir_buf) return -1;
-    
-    size_t read = fread(dir_buf, 1, hdr->root_dir_size, f);
-    if (read != hdr->root_dir_size) {
-        free(dir_buf);
-        return -1;
-    }
-    
-    /* Parsear entradas de directorio */
-    uint32_t num_entries = hdr->root_dir_size / sizeof(xiso_dir_entry_t);
-    for (uint32_t i = 0; i < num_entries; i++) {
-        xiso_dir_entry_t *entry = (xiso_dir_entry_t *)(dir_buf + i * sizeof(xiso_dir_entry_t));
-        
-        /* Leer nombre del archivo */
-        char name[256];
-        uint32_t name_off = entry->name_offset;
-        fseek(f, name_off, SEEK_SET);
-        fread(name, 1, entry->name_size, f);
-        name[entry->name_size] = '\0';
-        
-        if (strcasecmp(name, target_name) == 0) {
-            *out_offset = entry->data_offset;
-            *out_size = entry->data_size;
-            free(dir_buf);
-            return 0;
-        }
-    }
-    
-    free(dir_buf);
-    return -1;
-}
+    ps3Log("[XBE] parse_xbe_header: size=%zu", size);
 
-int xbe_extract_from_iso(const char *iso_path, uint8_t **out_buf, size_t *out_size)
-{
-    if (!iso_path || !out_buf || !out_size) return -1;
-
-    FILE *f = fopen(iso_path, "rb");
-    if (!f) return -1;
-
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-
-    if (size < 0x1000) {
-        fclose(f);
+    if (size < 0x178) {
+        ps3Log("[XBE] parse_xbe_header: size < 0x178 (%zu)", size);
         return -1;
     }
 
-    /* Leer primeros 64KB para detectar XISO en cualquier offset */
-    uint8_t scan_buf[65536];
-    size_t scan_size = (size > 65536) ? 65536 : size;
-    fread(scan_buf, 1, scan_size, f);
-    fseek(f, 0, SEEK_SET);
-
-    /* Buscar magic "XISO" (0x4F534958 LE) en los primeros 64KB */
-    long xiso_offset = -1;
-    for (size_t i = 0; i + 4 <= scan_size; i += 4) {
-        if (le32(scan_buf + i) == 0x4F534958) { /* "XISO" LE */
-            xiso_offset = i;
-            ps3Log("[XBE] Magic XISO encontrado en offset 0x%lX", xiso_offset);
-            break;
-        }
-    }
-
-    if (xiso_offset >= 0) {
-        ps3Log("[XBE] Detectado formato XISO en offset 0x%lX", xiso_offset);
-        
-        /* Leer header XISO desde el offset encontrado */
-        fseek(f, xiso_offset, SEEK_SET);
-        uint8_t header[256];
-        fread(header, 1, 256, f);
-        
-        xiso_header_t xiso_hdr;
-        memcpy(&xiso_hdr, header, sizeof(xiso_header_t));
-        xiso_hdr.magic = le32((uint8_t*)&xiso_hdr.magic);
-        xiso_hdr.header_size = le32((uint8_t*)&xiso_hdr.header_size);
-        xiso_hdr.data_offset = le32((uint8_t*)&xiso_hdr.data_offset);
-        xiso_hdr.root_dir_offset = le32((uint8_t*)&xiso_hdr.root_dir_offset);
-        xiso_hdr.root_dir_size = le32((uint8_t*)&xiso_hdr.root_dir_size);
-        
-        /* Los offsets en XISO son relativos al inicio del archivo XISO */
-        xiso_hdr.data_offset += xiso_offset;
-        xiso_hdr.root_dir_offset += xiso_offset;
-        
-        ps3Log("[XBE] XISO: data_off=0x%X, root_off=0x%X, root_sz=0x%X", 
-               xiso_hdr.data_offset, xiso_hdr.root_dir_offset, xiso_hdr.root_dir_size);
-        
-        /* Buscar default.xbe en el filesystem XISO */
-        uint32_t xbe_offset = 0, xbe_size = 0;
-        if (parse_xiso_filesystem(f, &xiso_hdr, "default.xbe", &xbe_offset, &xbe_size) == 0) {
-            ps3Log("[XBE] Encontrado default.xbe en offset 0x%X, size=0x%X", xbe_offset, xbe_size);
-            
-            uint8_t *buf = malloc(xbe_size);
-            if (!buf) {
-                fclose(f);
-                return -1;
-            }
-            
-            fseek(f, xbe_offset, SEEK_SET);
-            size_t read = fread(buf, 1, xbe_size, f);
-            fclose(f);
-            
-            if (read != xbe_size) {
-                free(buf);
-                return -1;
-            }
-            
-            /* Verificar XBE magic */
-            if (le32(buf) != XBE_MAGIC) {
-                free(buf);
-                return -1;
-            }
-            
-            *out_buf = buf;
-            *out_size = xbe_size;
-            ps3Log("[XBE] default.xbe extraido OK (%u bytes)", xbe_size);
-            return 0;
-        }
-        
-        ps3Log("[XBE] ERROR: default.xbe no encontrado en XISO");
-        fclose(f);
+    if (le32(buf) != XBE_MAGIC) {
+        ps3Log("[XBE] parse_xbe_header: magic mismatch (0x%08X)", le32(buf));
         return -1;
     }
-    
-    /* ISO estándar (Xbox DVD) - buscar en offset conocido 0x18300000 para XGD1, etc.
-     * Para Fase 1: intentar leer todo el archivo y buscar "default.xbe" string */
-    ps3Log("[XBE] Detectado ISO estándar, probando offsets conocidos de Xbox DVD...");
 
-    /* Offsets conocidos de particiones Xbox en DVDs:
-     * XGD1:  0x18300000 (404 MB) - DVD-9 capa 0
-     * XGD2:  0x0FD90000 (260 MB) - DVD-9 capa 1  
-     * XGD3:  0x02080000 (34 MB)  - DVD-5
-     * Algunos dumps usan offset 0 (partición directa) */
-    static const uint32_t xbox_offsets[] = {
-        0x00000000,  /* Partición directa / XISO */
-        0x02080000,  /* XGD3 */
-        0x0FD90000,  /* XGD2 */
-        0x18300000,  /* XGD1 */
-    };
-    
-    uint8_t *xbe_buf = NULL;
-    size_t xbe_size = 0;
-    int found = 0;
-    
-    for (int i = 0; i < (int)(sizeof(xbox_offsets) / sizeof(xbox_offsets[0])); i++) {
-        uint32_t offset = xbox_offsets[i];
-        
-        if (offset >= (uint32_t)size) continue;
-        
-        /* Leer 4KB en el offset para verificar XBE magic */
-        uint8_t test_buf[4096];
-        fseek(f, offset, SEEK_SET);
-        size_t r = fread(test_buf, 1, sizeof(test_buf), f);
-        if (r < 4) continue;
-        
-        if (le32(test_buf) == XBE_MAGIC) {
-            ps3Log("[XBE] XBE magic encontrado en offset 0x%08X (probando offset 0x%08X)", offset, offset);
-            
-            /* Leer cabecera XBE para obtener tamaño real */
-            uint32_t xbe_hdr_size = le32(test_buf + 0x10C); /* size_of_image */
-            if (xbe_hdr_size == 0 || xbe_hdr_size > (size - offset)) {
-                xbe_hdr_size = size - offset; /* Fallback */
-            }
-            
-            /* Limitar a máximo razonable (20 MB para XBE típico) */
-            if (xbe_hdr_size > 20 * 1024 * 1024) xbe_hdr_size = 20 * 1024 * 1024;
-            
-            xbe_buf = malloc(xbe_hdr_size);
-            if (!xbe_buf) continue;
-            
-            fseek(f, offset, SEEK_SET);
-            size_t r = fread(xbe_buf, 1, xbe_hdr_size, f);
-            fclose(f);
-            
-            if (r != xbe_hdr_size) {
-                free(xbe_buf);
-                xbe_buf = NULL;
-                continue;
-            }
-            
-            if (le32(xbe_buf) != XBE_MAGIC) {
-                free(xbe_buf);
-                xbe_buf = NULL;
-                continue;
-            }
-            
-            xbe_size = xbe_hdr_size;
-            found = 1;
-            ps3Log("[XBE] XBE extraido OK desde offset 0x%08X (%zu bytes)", offset, xbe_size);
-            break;
-        }
-    }
-    
-    if (!found) {
-        ps3Log("[XBE] XBE magic no encontrado en offsets conocidos");
-        fclose(f);
+    memset(hdr, 0, sizeof(xbe_header_t));
+    hdr->magic = le32(buf);
+    memcpy(hdr->digital_sig, buf + 0x04, 256);
+
+    hdr->base_addr        = le32(buf + 0x104);
+    hdr->size_of_headers  = le32(buf + 0x108);
+    hdr->size_of_image    = le32(buf + 0x10C);
+    hdr->timestamp        = le32(buf + 0x114);
+    hdr->cert_addr        = le32(buf + 0x118);
+    hdr->num_sections     = le32(buf + 0x11C);
+    hdr->sections_addr    = le32(buf + 0x120);
+    hdr->tls_addr         = le32(buf + 0x12C);
+    hdr->pe_stack_commit  = le32(buf + 0x130);
+    hdr->pe_heap_reserve  = le32(buf + 0x134);
+    hdr->pe_heap_commit   = le32(buf + 0x138);
+    hdr->pe_base_addr     = le32(buf + 0x13C);
+    hdr->pe_size_of_image = le32(buf + 0x140);
+    hdr->pe_checksum      = le32(buf + 0x144);
+    hdr->num_libraries    = le32(buf + 0x160);
+    hdr->libraries_addr   = le32(buf + 0x164);
+
+    /* Entry point y kernel thunk van cifrados (XOR) en retail y debug. */
+    uint32_t enc_entry = le32(buf + 0x128);
+    uint32_t enc_thunk = le32(buf + 0x158);
+    uint32_t lo = hdr->base_addr;
+    uint32_t hi = hdr->base_addr + hdr->size_of_image;
+    uint32_t e_retail = enc_entry ^ XBE_ENTRY_KEY_RETAIL;
+    uint32_t e_debug  = enc_entry ^ XBE_ENTRY_KEY_DEBUG;
+
+    if (e_retail >= lo && e_retail < hi) {
+        hdr->entry_point       = e_retail;
+        hdr->kernel_thunk_addr = enc_thunk ^ XBE_THUNK_KEY_RETAIL;
+        ps3Log("[XBE] Claves RETAIL");
+    } else if (e_debug >= lo && e_debug < hi) {
+        hdr->entry_point       = e_debug;
+        hdr->kernel_thunk_addr = enc_thunk ^ XBE_THUNK_KEY_DEBUG;
+        ps3Log("[XBE] Claves DEBUG");
+    } else if (enc_entry >= lo && enc_entry < hi) {
+        /* Header ya decodificado en memoria huésped. */
+        hdr->entry_point       = enc_entry;
+        hdr->kernel_thunk_addr = enc_thunk;
+        ps3Log("[XBE] Entry sin cifrar");
+    } else {
+        ps3Log("[XBE] entry inválido: enc=0x%08X retail=0x%08X debug=0x%08X",
+               enc_entry, e_retail, e_debug);
         return -1;
     }
-    
-    *out_buf = xbe_buf;
-    *out_size = xbe_size;
+
+    ps3Log("[XBE] base=0x%08X img=0x%X hdrs=0x%X entry=0x%08X secs=%u libs=%u thunk=0x%08X",
+           hdr->base_addr, hdr->size_of_image, hdr->size_of_headers,
+           hdr->entry_point, hdr->num_sections, hdr->num_libraries,
+           hdr->kernel_thunk_addr);
+
+    if (hdr->num_sections == 0 || hdr->num_sections > XBE_MAX_SECTIONS) {
+        ps3Log("[XBE] num_sections fuera de rango (%u)", hdr->num_sections);
+        return -1;
+    }
+    if (hdr->num_libraries > XBE_MAX_LIBRARIES) {
+        ps3Log("[XBE] num_libraries fuera de rango (%u)", hdr->num_libraries);
+        return -1;
+    }
+    if (hdr->base_addr < 0x00010000) {
+        ps3Log("[XBE] base_addr < 0x00010000");
+        return -1;
+    }
+
+    ps3Log("[XBE] parse_xbe_header OK");
     return 0;
 }
 
+/* Las cabeceras de sección viven dentro de la región de headers del propio
+ * archivo (VA - base). Leemos del buffer, NO del VM: en este punto el VM aún
+ * no está mapeado y la región de headers puede no ser una sección. */
+static void parse_sections(const uint8_t *buf, size_t size, xbe_header_t *hdr)
+{
+    if (!hdr->sections_addr || !hdr->num_sections) return;
+    if (hdr->sections_addr < hdr->base_addr) {
+        ps3Log("[XBE] sections_addr < base_addr");
+        return;
+    }
+
+    uint32_t off = hdr->sections_addr - hdr->base_addr;
+    uint64_t need = (uint64_t)hdr->num_sections * XBE_SECTION_HDR_SIZE;
+    if (off > size || need > size - off) {
+        ps3Log("[XBE] tabla de secciones fuera del archivo (off=0x%X need=%llu size=%zu)",
+               off, (unsigned long long)need, size);
+        return;
+    }
+
+    hdr->sections = calloc(hdr->num_sections, sizeof(xbe_section_t));
+    if (!hdr->sections) return;
+
+    for (uint32_t i = 0; i < hdr->num_sections; i++) {
+        const uint8_t *s = buf + off + (uint64_t)i * XBE_SECTION_HDR_SIZE;
+        xbe_section_t *sec = &hdr->sections[i];
+
+        sec->flags        = le32(s + 0x00);
+        sec->virtual_addr = le32(s + 0x04);
+        sec->virtual_size = le32(s + 0x08);
+        sec->raw_addr     = le32(s + 0x0C);
+        sec->raw_size     = le32(s + 0x10);
+        sec->name_addr    = le32(s + 0x14);
+        sec->name_size    = le32(s + 0x18);
+        sec->reserved     = le32(s + 0x1C);
+    }
+
+    ps3Log("[XBE] parse_sections: %u secciones, 1a va=0x%08X raw=0x%X size=0x%X",
+           hdr->num_sections, hdr->sections[0].virtual_addr,
+           hdr->sections[0].raw_addr, hdr->sections[0].raw_size);
+}
+
+/* El array de la cabecera (0x164) es la lista de VERSIONES de librería:
+ * entradas de 16 bytes con el nombre inline (8 bytes) + major/minor/build/flags.
+ * No es el directorio de imports (esos van por el kernel thunk / 0x15C). */
+static void parse_libraries(const uint8_t *buf, size_t size, xbe_header_t *hdr)
+{
+    if (!hdr->libraries_addr || !hdr->num_libraries) return;
+    if (hdr->libraries_addr < hdr->base_addr) return;
+
+    uint32_t off = hdr->libraries_addr - hdr->base_addr;
+    uint64_t need = (uint64_t)hdr->num_libraries * XBE_LIBRARY_HDR_SIZE;
+    if (off > size || need > size - off) {
+        ps3Log("[XBE] tabla de librerías fuera del archivo (off=0x%X need=%llu)",
+               off, (unsigned long long)need);
+        return;
+    }
+
+    hdr->libraries = calloc(hdr->num_libraries, sizeof(xbe_library_t));
+    hdr->library_names = calloc(hdr->num_libraries, sizeof(char *));
+    if (!hdr->libraries || !hdr->library_names) return;
+
+    for (uint32_t i = 0; i < hdr->num_libraries; i++) {
+        const uint8_t *l = buf + off + (uint64_t)i * XBE_LIBRARY_HDR_SIZE;
+        xbe_library_t *lib = &hdr->libraries[i];
+
+        char name[9];
+        memcpy(name, l, 8);
+        name[8] = '\0';
+        hdr->library_names[i] = strdup(name);
+
+        /* Reutilizamos los campos para exponer la versión. */
+        lib->name_addr         = 0;
+        lib->timestamp         = ((uint32_t)le16(l + 8) << 16) | le16(l + 10);
+        lib->import_table_addr = le16(l + 12);
+        lib->import_count      = le16(l + 14);
+    }
+    /* No hay imports en este array; se resolverán desde el kernel thunk. */
+    hdr->import_count = 0;
+
+    ps3Log("[XBE] parse_libraries: %u librerías (1a: %s)",
+           hdr->num_libraries, hdr->library_names[0] ? hdr->library_names[0] : "?");
+}
+
+static void resolve_imports(xbe_header_t *hdr)
+{
+    /* Placeholder: los imports reales se resuelven desde kernel_thunk_addr
+     * (tabla de thunks) en la fase de kernel HLE, no desde el array de
+     * versiones de librería. */
+    (void)hdr;
+    return;
+}
+
 /* ============================================================
- * Instrucciones básicas de CPU (necesarias para boot)
+ * HLE: resolución de la tabla de thunks del kernel
  * ============================================================ */
+uint32_t g_hle_ordinal[HLE_MAX_ORDINALS];
+uint16_t g_hle_argbytes[HLE_MAX_ORDINALS];
+uint8_t  g_hle_abi[HLE_MAX_ORDINALS];
+const char *g_hle_name[HLE_MAX_ORDINALS];
+int      g_hle_count = 0;
+
+static void patch_kernel_thunks(xbe_header_t *hdr)
+{
+    g_hle_count = 0;
+    uint32_t va = hdr->kernel_thunk_addr;
+    uint32_t data_idx = 0;
+
+    if (va == 0 || va >= XBOX_RAM_SIZE) {
+        ps3Log("[HLE] sin tabla de thunks (addr=0x%08X)", va);
+        return;
+    }
+
+    for (int i = 0; i < HLE_MAX_ORDINALS; i++) {
+        uint32_t slot = va + (uint32_t)i * 4u;
+        if (slot + 4u > XBOX_RAM_SIZE) break;
+
+        uint32_t v = vm_read32(slot);
+        if ((v & 0x80000000u) == 0) break;   /* fin de la tabla */
+
+        uint32_t ord = v & 0x7FFFFFFFu;
+        const hle_export_t *e = hle_export_lookup(ord);
+
+        g_hle_ordinal[i]  = ord;
+        g_hle_argbytes[i] = e ? e->arg_bytes : 0;
+        g_hle_abi[i]      = e ? e->abi : 0xFF;
+        g_hle_name[i]     = e ? e->name : "?";
+
+        uint32_t target;
+        if (e && e->abi == 3) {
+            /* Export de DATOS: el slot debe contener la dirección de una
+             * variable, no un trampolín de código. Ej: LaunchDataPage es un
+             * puntero que el juego lee/escribe. */
+            target = HLE_DATA_BASE + data_idx * HLE_DATA_STRIDE;
+            data_idx++;
+            for (uint32_t k = 0; k < HLE_DATA_STRIDE; k += 4)
+                vm_write32(target + k, 0);
+            vm_write32(slot, target);
+            ps3Log("[HLE] data export %s(ord 0x%X) -> celda 0x%08X",
+                   e->name, ord, target);
+        } else {
+            /* Export de código: trampolín interceptado por cpu_interp. */
+            target = HLE_STUB_BASE + (uint32_t)i * HLE_STUB_STRIDE;
+            vm_write32(target, 0xF1u);
+            vm_write32(slot, target);
+        }
+        g_hle_count = i + 1;
+    }
+
+    ps3Log("[HLE] thunks del kernel resueltos: %d (datos: %u)", g_hle_count, data_idx);
+}
+
+static int map_sections_to_vm(const uint8_t *buf, size_t buf_size, xbe_header_t *hdr)
+{
+    if (!hdr->sections) return -1;
+
+    /* Mapear también la región de headers (contiene certificado, tabla de
+     * secciones y nombres). No suele ser una sección propia, pero el código
+     * huésped puede leerla. */
+    if (hdr->size_of_headers > 0 && hdr->size_of_headers <= buf_size) {
+        if (vm_map_section(hdr->base_addr, buf, hdr->size_of_headers, VM_READ) != 0) {
+            ps3Log("[XBE] aviso: headers ya mapeados o solapan (base=0x%08X)", hdr->base_addr);
+        }
+    }
+
+    for (uint32_t i = 0; i < hdr->num_sections; i++) {
+        xbe_section_t *sec = &hdr->sections[i];
+        if (sec->virtual_size == 0) continue;
+
+        /* raw_size==0 => sección sólo BSS (sin datos en archivo) */
+        if (sec->raw_size > 0) {
+            if (sec->raw_addr > buf_size || sec->raw_size > buf_size - sec->raw_addr) {
+                ps3Log("[XBE] sección %u fuera del archivo: raw=0x%X size=0x%X (buf=%zu)",
+                       i, sec->raw_addr, sec->raw_size, buf_size);
+                return -1;
+            }
+            if (sec->virtual_addr + sec->raw_size > XBOX_RAM_SIZE) {
+                ps3Log("[XBE] sección %u excede RAM: va=0x%08X size=0x%X",
+                       i, sec->virtual_addr, sec->raw_size);
+                return -1;
+            }
+
+            const uint8_t *src = buf + sec->raw_addr;
+            int flags = VM_READ;
+            if (sec->flags & XBE_SECTION_WRITABLE) flags |= VM_WRITE;
+            if (sec->flags & XBE_SECTION_EXECUTABLE) flags |= VM_EXEC;
+
+            if (vm_map_section(sec->virtual_addr, src, sec->raw_size, flags) != 0) {
+                ps3Log("[XBE] vm_map_section falló: sección %u va=0x%08X size=0x%X",
+                       i, sec->virtual_addr, sec->raw_size);
+                return -1;
+            }
+        }
+
+        if (sec->virtual_size > sec->raw_size) {
+            uint32_t bss_start = sec->virtual_addr + sec->raw_size;
+            size_t bss_size = sec->virtual_size - sec->raw_size;
+            if (bss_start + bss_size > XBOX_RAM_SIZE) return -1;
+            uint8_t *dst = (uint8_t *)vm_translate(bss_start);
+            if (dst) memset(dst, 0, bss_size);
+        }
+    }
+    return 0;
+}
+
+void xbe_context_init(xbe_context_t *ctx)
+{
+    memset(ctx, 0, sizeof(xbe_context_t));
+}
+
+int xbe_load_from_buffer(xbe_context_t *ctx, const uint8_t *buf, size_t size)
+{
+    ps3Log("[XBE] xbe_load_from_buffer: size=%zu", size);
+    if (!ctx || !buf) return -1;
+    xbe_free(ctx);
+    xbe_context_init(ctx);
+
+    if (xbe_is_valid(buf, size) != 0) {
+        ps3Log("[XBE] xbe_is_valid FAILED");
+        return -1;
+    }
+    ps3Log("[XBE] xbe_is_valid OK");
+
+    if (parse_xbe_header(buf, size, &ctx->header) != 0) {
+        ps3Log("[XBE] parse_xbe_header FAILED");
+        return -1;
+    }
+    ps3Log("[XBE] parse_xbe_header OK, entry_point=0x%08X", ctx->header.entry_point);
+
+    /* Parsear las tablas del archivo ANTES de mapear: map_sections_to_vm
+     * necesita hdr->sections ya relleno. */
+    parse_sections(buf, size, &ctx->header);
+    if (!ctx->header.sections) {
+        ps3Log("[XBE] parse_sections sin secciones");
+        return -1;
+    }
+    ps3Log("[XBE] parse_sections OK");
+    parse_libraries(buf, size, &ctx->header);
+    ps3Log("[XBE] parse_libraries OK");
+
+    if (!vm_get_base_ptr()) {
+        if (vm_init() != 0) {
+            ps3Log("[XBE] vm_init FAILED");
+            return -1;
+        }
+    }
+    ps3Log("[XBE] VM OK");
+
+    if (map_sections_to_vm(buf, size, &ctx->header) != 0) {
+        ps3Log("[XBE] map_sections_to_vm FAILED");
+        return -1;
+    }
+    ps3Log("[XBE] map_sections_to_vm OK");
+
+    /* Patch global heap object vtable (at 0x215500 in XBE image).
+     * The original vtable at 0x1A1560 only has ~5 entries, but code at 0x4C154
+     * calls [vtable+0x28] (10th entry). Create a patched vtable in HLE heap area
+     * and update the global object's vtable pointer. */
+    {
+        uint32_t heap_obj_va = 0x00215500;
+        uint32_t src_vt = 0x001A1560;
+        uint32_t dst_vt = 0x02400000;  /* in HLE_HEAP_BASE area */
+        uint8_t *obj_ptr = vm_translate(heap_obj_va);
+        uint8_t *src_ptr = vm_translate(src_vt);
+        uint8_t *dst_ptr = vm_translate(dst_vt);
+        if (obj_ptr && src_ptr && dst_ptr) {
+            for (int i = 0; i < 16; i++) {
+                vm_write32(dst_vt + i * 4, vm_read32(src_vt + i * 4));
+            }
+            vm_write32(dst_vt + 0x28, 0x000606A7);  /* safe stub: ret at 0x606A7 */
+            vm_write32(heap_obj_va, dst_vt);
+            ps3Log("[XBE] Global heap vtable patched: obj=%08X -> vt=%08X [10th]=%08X",
+                   heap_obj_va, dst_vt, vm_read32(dst_vt + 0x28));
+        } else {
+            ps3Log("[XBE] WARNING: could not patch heap vtable (obj=%p src=%p dst=%p)",
+                   obj_ptr, src_ptr, dst_ptr);
+        }
+    }
+
+    /* Also patch CRT startup instruction at 0xAC38D that writes vtable to heap object.
+     * Original: C7 05 00 55 21 00 60 15 1A 00  (mov dword ptr [0x215500], 0x1A1560)
+     * Change immediate to our patched vtable at 0x02400000.
+     * Use byte-level reads to avoid endianness confusion. */
+    {
+        uint32_t patch_addr = 0x000AC38D;
+        /* Check bytes: C7 05 00 55 21 00 60 15 1A 00 */
+        if (vm_read8(patch_addr + 0) == 0xC7 &&
+            vm_read8(patch_addr + 1) == 0x05 &&
+            vm_read8(patch_addr + 2) == 0x00 &&
+            vm_read8(patch_addr + 3) == 0x55 &&
+            vm_read8(patch_addr + 4) == 0x21 &&
+            vm_read8(patch_addr + 5) == 0x00 &&
+            vm_read8(patch_addr + 6) == 0x60 &&
+            vm_read8(patch_addr + 7) == 0x15 &&
+            vm_read8(patch_addr + 8) == 0x1A &&
+            vm_read8(patch_addr + 9) == 0x00) {
+            /* Write new immediate 0x02400000 as little-endian: 00 00 40 02 */
+            vm_write8(patch_addr + 6, 0x00);
+            vm_write8(patch_addr + 7, 0x00);
+            vm_write8(patch_addr + 8, 0x40);
+            vm_write8(patch_addr + 9, 0x02);
+            ps3Log("[XBE] Patched CRT init at 0xAC38D to write vtable=0x02400000");
+        } else {
+            ps3Log("[XBE] WARNING: CRT patch at 0xAC38D not as expected (%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X)",
+                   vm_read8(patch_addr + 0), vm_read8(patch_addr + 1), vm_read8(patch_addr + 2), vm_read8(patch_addr + 3),
+                   vm_read8(patch_addr + 4), vm_read8(patch_addr + 5), vm_read8(patch_addr + 6), vm_read8(patch_addr + 7),
+                   vm_read8(patch_addr + 8), vm_read8(patch_addr + 9));
+        }
+    }
+
+    resolve_imports(&ctx->header);
+    ps3Log("[XBE] resolve_imports OK");
+
+    /* NOTA: el array de 0x164 sólo contiene VERSIONES de librerías estáticas
+     * (nombre + major/minor/build). NO es una tabla de imports: tratarlo como
+     * tal corrompía la cabecera XBE (0x10000+) con stubs. Los imports no-kernel
+     * reales viven en header+0x15C (no_kernel_import_addr); si es 0 no hay. */
+    if (ctx->header.num_libraries) {
+        ps3Log("[XBE] %u librerías estáticas (sin imports no-kernel)",
+               ctx->header.num_libraries);
+    }
+
+    patch_kernel_thunks(&ctx->header);
+
+    ctx->entry_point = ctx->header.entry_point;
+    ctx->loaded = 1;
+    ps3Log("[XBE] xbe_load_from_buffer OK, entry=0x%08X", ctx->entry_point);
+    return 0;
+}

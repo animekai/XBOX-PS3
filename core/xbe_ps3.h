@@ -17,9 +17,34 @@ extern "C" {
  * Referencia: xbased/native/xbox/xbe.cpp
  * ============================================================ */
 
-#define XBE_MAGIC           0x45425800  /* "XBE\0" little-endian */
-#define XBE_MAX_SECTIONS    32
-#define XBE_MAX_LIBRARIES   16
+#define XBE_MAGIC           0x48454258  /* "XBEH" little-endian */
+#define XBE_MAX_SECTIONS    512
+#define XBE_MAX_LIBRARIES   48
+
+/* ============================================================
+ * HLE de imports del kernel (tabla de thunks XBE)
+ * ============================================================
+ * Cada entrada de la tabla de thunks (kernel_thunk_addr) contiene
+ * 0x80000000 | ordinal mientras no está resuelta. Sustituimos cada una por
+ * una dirección de trampolín en la RAM huésped; cuando la CPU salta allí,
+ * cpu_interp la intercepta y devuelve al llamador (de momento eax=0).
+ */
+#define HLE_STUB_BASE       0x03F00000u   /* dentro de los 64 MB, bajo la pila */
+#define HLE_STUB_STRIDE     16u
+#define HLE_DATA_BASE       0x03E00000u   /* celdas para exports de datos */
+#define HLE_DATA_STRIDE     0x40u
+#define HLE_MAX_ORDINALS    512
+
+extern uint32_t g_hle_ordinal[HLE_MAX_ORDINALS];
+extern uint16_t g_hle_argbytes[HLE_MAX_ORDINALS]; /* stdcall: bytes a limpiar */
+extern uint8_t  g_hle_abi[HLE_MAX_ORDINALS];
+extern const char *g_hle_name[HLE_MAX_ORDINALS];
+extern int      g_hle_count;
+
+/* Tamaño real de una entrada de cabecera de sección XBE (xemu-xbe.h) */
+#define XBE_SECTION_HDR_SIZE 56
+/* Tamaño real de una entrada del array de versiones de librería */
+#define XBE_LIBRARY_HDR_SIZE 16
 #define XBE_MAX_IMPORTS     256
 
 /* Flags de sección */
