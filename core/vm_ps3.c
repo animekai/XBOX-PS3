@@ -148,6 +148,9 @@ int nv2a_mmio_write32(uint32_t guest_va, uint32_t val)
         return 0; /* Not in NV2A range */
     }
 
+    ps3Log("[NV2A] MMIO write: 0x%08X = 0x%08X", guest_va, val);
+    ps3LogFlush();
+
     uint32_t off = guest_va - NV2A_BASE;
     g_nv2a_regs[off / 4] = val; /* Shadow for reads */
 
