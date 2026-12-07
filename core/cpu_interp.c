@@ -216,44 +216,78 @@ static uint32_t exec_mov(cpu_state_t *cpu, operand_t *dst, operand_t *src)
 }
 
 /* ============================================================
- * Flags arithmetic helpers
+ * Flags arithmetic helpers (size-aware: 8/16/32 bits)
  * ============================================================ */
-static inline void update_flags_arith32(cpu_state_t *cpu, uint32_t result, uint32_t op1, uint32_t op2, int is_sub)
+static inline uint32_t size_mask(int size)
 {
+    return (size == 1) ? 0xFFu : (size == 2) ? 0xFFFFu : 0xFFFFFFFFu;
+}
+
+static inline int size_bits(int size)
+{
+    return (size == 1) ? 8 : (size == 2) ? 16 : 32;
+}
+
+/* is_sub: 0=ADD/ADC, 1=SUB/SBB/CMP
+ * carry_in: acarreo/borrow de entrada (ADC=CF, SBB=CF, resto 0) */
+static inline void update_flags_arith(cpu_state_t *cpu, uint32_t result, uint32_t op1, uint32_t op2, int size, int is_sub, int carry_in)
+{
+    uint32_t mask = size_mask(size);
+    int bits = size_bits(size);
+
+    result &= mask;
+    op1 &= mask;
+    op2 &= mask;
+
     cpu_set_flag(cpu, FLAG_ZF, result == 0);
-    cpu_set_flag(cpu, FLAG_SF, (result >> 31) & 1);
+    cpu_set_flag(cpu, FLAG_SF, (result >> (bits - 1)) & 1);
     cpu_set_flag(cpu, FLAG_PF, __builtin_parity(result & 0xFF));
-    
-    /* Carry: para ADD = carry out, para SUB = borrow */
+
+    /* Carry/borrow considerando el acarreo de entrada */
     if (is_sub) {
-        cpu_set_flag(cpu, FLAG_CF, op1 < op2);
+        uint64_t sub = (uint64_t)op2 + (uint64_t)(carry_in ? 1 : 0);
+        cpu_set_flag(cpu, FLAG_CF, (uint64_t)op1 < sub);
     } else {
-        uint64_t r64 = (uint64_t)op1 + (uint64_t)op2;
-        cpu_set_flag(cpu, FLAG_CF, (r64 >> 32) & 1);
+        uint64_t r64 = (uint64_t)op1 + (uint64_t)op2 + (uint64_t)(carry_in ? 1 : 0);
+        cpu_set_flag(cpu, FLAG_CF, (r64 >> bits) & 1);
     }
-    
-    /* Overflow: signos de operandos iguales y resultado distinto (ADD)
-       o signos distintos y resultado distinto del destino (SUB) */
-    uint32_t sign1 = (op1 >> 31) & 1;
-    uint32_t sign2 = (op2 >> 31) & 1;
-    uint32_t signr = (result >> 31) & 1;
+
+    /* Overflow */
+    uint32_t sign1 = (op1 >> (bits - 1)) & 1;
+    uint32_t sign2 = (op2 >> (bits - 1)) & 1;
+    uint32_t signr = (result >> (bits - 1)) & 1;
     if (is_sub) {
         cpu_set_flag(cpu, FLAG_OF, (sign1 != sign2) && (sign1 != signr));
     } else {
         cpu_set_flag(cpu, FLAG_OF, (sign1 == sign2) && (sign1 != signr));
     }
-    
+
     /* Auxiliary carry (bit 3) */
     cpu_set_flag(cpu, FLAG_AF, ((op1 ^ op2 ^ result) & 0x10) != 0);
 }
 
-static inline void update_flags_logic32(cpu_state_t *cpu, uint32_t result)
+static inline void update_flags_logic(cpu_state_t *cpu, uint32_t result, int size)
 {
+    uint32_t mask = size_mask(size);
+    int bits = size_bits(size);
+    result &= mask;
+
     cpu_set_flag(cpu, FLAG_ZF, result == 0);
-    cpu_set_flag(cpu, FLAG_SF, (result >> 31) & 1);
+    cpu_set_flag(cpu, FLAG_SF, (result >> (bits - 1)) & 1);
     cpu_set_flag(cpu, FLAG_PF, __builtin_parity(result & 0xFF));
     cpu_set_flag(cpu, FLAG_CF, 0);
     cpu_set_flag(cpu, FLAG_OF, 0);
+}
+
+/* Compatibilidad para call-sites que ya trabajan en 32 bits */
+static inline void update_flags_arith32(cpu_state_t *cpu, uint32_t result, uint32_t op1, uint32_t op2, int is_sub)
+{
+    update_flags_arith(cpu, result, op1, op2, 4, is_sub, 0);
+}
+
+static inline void update_flags_logic32(cpu_state_t *cpu, uint32_t result)
+{
+    update_flags_logic(cpu, result, 4);
 }
 
 /* ============================================================
@@ -461,15 +495,16 @@ static uint32_t exec_cmpxchg(cpu_state_t *cpu, uint8_t op2)
 
 static uint32_t exec_test(cpu_state_t *cpu, uint8_t opcode, uint8_t modrm)
 {
-    operand_t dst = decode_modrm(cpu, (opcode == 0x84) ? 1 : 4);
+    int size = (opcode == 0x84) ? 1 : 4;
+    operand_t dst = decode_modrm(cpu, size);
     dst.reg_idx = get_reg(modrm);
-    operand_t src = {.type=0, .reg_idx=get_reg(modrm), .size=(opcode == 0x84) ? 1 : 4};
-    
+    operand_t src = {.type=0, .reg_idx=get_reg(modrm), .size=size};
+
     uint32_t a = read_operand(cpu, &dst);
     uint32_t b = read_operand(cpu, &src);
     uint32_t result = a & b;
-    
-    update_flags_logic32(cpu, result);
+
+    update_flags_logic(cpu, result, size);
     return 1;
 }
 
@@ -562,15 +597,26 @@ static uint32_t exec_shld_shrd(cpu_state_t *cpu, uint8_t op2)
 static uint32_t exec_push(cpu_state_t *cpu, operand_t *op)
 {
     uint32_t val = read_operand(cpu, op);
-    cpu->regs[REG_ESP] -= 4;
-    vm_write32(cpu->regs[REG_ESP], val);
+    if (op->size == 2) {
+        cpu->regs[REG_ESP] -= 2;
+        vm_write16(cpu->regs[REG_ESP], val & 0xFFFF);
+    } else {
+        cpu->regs[REG_ESP] -= 4;
+        vm_write32(cpu->regs[REG_ESP], val);
+    }
     return 2;
 }
 
 static uint32_t exec_pop(cpu_state_t *cpu, operand_t *op)
 {
-    uint32_t val = vm_read32(cpu->regs[REG_ESP]);
-    cpu->regs[REG_ESP] += 4;
+    uint32_t val;
+    if (op->size == 2) {
+        val = vm_read16(cpu->regs[REG_ESP]);
+        cpu->regs[REG_ESP] += 2;
+    } else {
+        val = vm_read32(cpu->regs[REG_ESP]);
+        cpu->regs[REG_ESP] += 4;
+    }
     write_operand(cpu, op, val);
     return 2;
 }
@@ -659,35 +705,40 @@ static uint32_t exec_jcc32(cpu_state_t *cpu, int condition)
 
 static uint32_t exec_arith(cpu_state_t *cpu, operand_t *dst, operand_t *src, int op)
 {
-    uint32_t a = read_operand(cpu, dst);
-    uint32_t b = read_operand(cpu, src);
+    int size = dst->size;
+    uint32_t mask = size_mask(size);
+    uint32_t a = read_operand(cpu, dst) & mask;
+    uint32_t b = read_operand(cpu, src) & mask;
     uint32_t result = 0;
-    
+    uint32_t cf = cpu_get_flag(cpu, FLAG_CF) ? 1 : 0;
+
     switch (op) {
-        case 0: /* ADD */ result = a + b; update_flags_arith32(cpu, result, a, b, 0); break;
-        case 1: /* OR  */ result = a | b;  update_flags_logic32(cpu, result); break;
-        case 2: /* ADC */ result = a + b + cpu_get_flag(cpu, FLAG_CF); update_flags_arith32(cpu, result, a, b, 0); break;
-        case 3: /* SBB */ result = a - b - cpu_get_flag(cpu, FLAG_CF); update_flags_arith32(cpu, result, a, b, 1); break;
-        case 4: /* AND */ result = a & b;  update_flags_logic32(cpu, result); break;
-        case 5: /* SUB */ result = a - b;  update_flags_arith32(cpu, result, a, b, 1); break;
-        case 6: /* XOR */ result = a ^ b;  update_flags_logic32(cpu, result); break;
-        case 7: /* CMP */ result = a - b;  update_flags_arith32(cpu, result, a, b, 1); break;
+        case 0: /* ADD */ result = a + b; update_flags_arith(cpu, result, a, b, size, 0, 0); break;
+        case 1: /* OR  */ result = a | b; update_flags_logic(cpu, result, size); break;
+        case 2: /* ADC */ result = a + b + cf; update_flags_arith(cpu, result, a, b, size, 0, cf); break;
+        case 3: /* SBB */ result = a - b - cf; update_flags_arith(cpu, result, a, b, size, 1, cf); break;
+        case 4: /* AND */ result = a & b; update_flags_logic(cpu, result, size); break;
+        case 5: /* SUB */ result = a - b; update_flags_arith(cpu, result, a, b, size, 1, 0); break;
+        case 6: /* XOR */ result = a ^ b; update_flags_logic(cpu, result, size); break;
+        case 7: /* CMP */ result = a - b; update_flags_arith(cpu, result, a, b, size, 1, 0); break;
     }
-    
-    if (op != 7) write_operand(cpu, dst, result);
+
+    if (op != 7) write_operand(cpu, dst, result & mask);
     return 1;
 }
 
 static uint32_t exec_inc_dec(cpu_state_t *cpu, operand_t *op, int is_inc)
 {
-    uint32_t a = read_operand(cpu, op);
-    uint32_t result = is_inc ? a + 1 : a - 1;
-    
+    int size = op->size;
+    uint32_t mask = size_mask(size);
+    uint32_t a = read_operand(cpu, op) & mask;
+    uint32_t result = (is_inc ? a + 1 : a - 1) & mask;
+
     /* INC/DEC no afectan CF */
     int old_cf = cpu_get_flag(cpu, FLAG_CF);
-    update_flags_arith32(cpu, result, a, 1, !is_inc);
+    update_flags_arith(cpu, result, a, 1, size, !is_inc, 0);
     cpu_set_flag(cpu, FLAG_CF, old_cf);
-    
+
     write_operand(cpu, op, result);
     return 1;
 }
@@ -714,6 +765,34 @@ static uint32_t exec_hlt(cpu_state_t *cpu)
 static uint32_t exec_int(cpu_state_t *cpu)
 {
     uint8_t vector = fetch8(cpu);
+
+    /* INT 0x2D es el servicio de depuracion del kernel de Xbox:
+     *   EAX = servicio (1 = imprimir cadena UNICODE_STRING en ECX)
+     *   ECX -> UNICODE_STRING { USHORT Length; USHORT MaximumLength; PWSTR Buffer; }
+     * Los CRT lo usan para mensajes de error en tiempo de ejecucion. */
+    if (vector == 0x2D) {
+        uint32_t service = cpu->regs[REG_EAX];
+        uint32_t str = cpu->regs[REG_ECX];
+        if (service == 1 && str && vm_translate(str) && vm_translate(str + 7)) {
+            uint32_t len = vm_read16(str) & 0xFFFF;
+            uint32_t buf = vm_read32(str + 4);
+            char text[256];
+            uint32_t i;
+            for (i = 0; i < len && i < sizeof(text) - 1 && vm_translate(buf + i); i++) {
+                char c = (char)vm_read8(buf + i);
+                text[i] = (c == '\n' || c == '\r') ? ' ' : c;
+            }
+            text[i] = 0;
+            ps3Log("[GUEST-DBG] %s", text);
+            ps3LogFlush();
+        }
+        cpu->regs[REG_EAX] = 0;
+        /* El CRT suele poner un INT3 tras el INT 0x2D para el depurador. */
+        if (vm_translate(cpu->eip) && vm_read8(cpu->eip) == 0xCC)
+            cpu->eip += 1;
+        return 1;
+    }
+
     cpu_raise_exception(cpu, vector, 0);
     return 5;
 }
@@ -723,7 +802,7 @@ static uint32_t exec_int(cpu_state_t *cpu)
  * ============================================================ */
 typedef uint32_t (*instr_handler_t)(cpu_state_t *cpu);
 
-static uint32_t handle_1byte(cpu_state_t *cpu, uint8_t opcode)
+static uint32_t handle_1byte(cpu_state_t *cpu, uint8_t opcode, int opsize)
 {
     switch (opcode) {
         /* NOP */
@@ -734,19 +813,19 @@ static uint32_t handle_1byte(cpu_state_t *cpu, uint8_t opcode)
         
         /* PUSH/POP reg */
         case 0x50: case 0x51: case 0x52: case 0x53:
-        case 0x54: case 0x55: case 0x56: case 0x57: /* PUSH r32 */
-            return exec_push(cpu, &(operand_t){.type=0, .reg_idx=opcode&7, .size=4});
+        case 0x54: case 0x55: case 0x56: case 0x57: /* PUSH r32/r16 */
+            return exec_push(cpu, &(operand_t){.type=0, .reg_idx=opcode&7, .size=opsize});
         case 0x58: case 0x59: case 0x5A: case 0x5B:
-        case 0x5C: case 0x5D: case 0x5E: case 0x5F: /* POP r32 */
-            return exec_pop(cpu, &(operand_t){.type=0, .reg_idx=opcode&7, .size=4});
+        case 0x5C: case 0x5D: case 0x5E: case 0x5F: /* POP r32/r16 */
+            return exec_pop(cpu, &(operand_t){.type=0, .reg_idx=opcode&7, .size=opsize});
         
         /* INC/DEC reg */
         case 0x40: case 0x41: case 0x42: case 0x43:
-        case 0x44: case 0x45: case 0x46: case 0x47: /* INC r32 */
-            return exec_inc_dec(cpu, &(operand_t){.type=0, .reg_idx=opcode&7, .size=4}, 1);
+        case 0x44: case 0x45: case 0x46: case 0x47: /* INC r32/r16 */
+            return exec_inc_dec(cpu, &(operand_t){.type=0, .reg_idx=opcode&7, .size=opsize}, 1);
         case 0x48: case 0x49: case 0x4A: case 0x4B:
-        case 0x4C: case 0x4D: case 0x4E: case 0x4F: /* DEC r32 */
-            return exec_inc_dec(cpu, &(operand_t){.type=0, .reg_idx=opcode&7, .size=4}, 0);
+        case 0x4C: case 0x4D: case 0x4E: case 0x4F: /* DEC r32/r16 */
+            return exec_inc_dec(cpu, &(operand_t){.type=0, .reg_idx=opcode&7, .size=opsize}, 0);
         
         /* RET */
         case 0xC3: return exec_ret(cpu, 0);        /* RET */
@@ -770,8 +849,17 @@ static uint32_t handle_1byte(cpu_state_t *cpu, uint8_t opcode)
         case 0x9E: cpu->eflags = (cpu->eflags & 0xFFFFFF00) | (cpu->regs[REG_EAX] & 0xFF); return 1; /* SAHF */
         
         /* PUSHF/POPF */
-        case 0x9C: return exec_push(cpu, &(operand_t){.type=2, .imm_val=cpu->eflags, .size=4}); /* PUSHFD */
-        case 0x9D: cpu->eflags = vm_read32(cpu->regs[REG_ESP]); cpu->regs[REG_ESP] += 4; return 1; /* POPFD */
+        case 0x9C: return exec_push(cpu, &(operand_t){.type=2, .imm_val=cpu->eflags, .size=opsize});
+        case 0x9D:
+            if (opsize == 2) {
+                uint32_t v = vm_read16(cpu->regs[REG_ESP]);
+                cpu->eflags = (cpu->eflags & 0xFFFF0000u) | v;
+                cpu->regs[REG_ESP] += 2;
+            } else {
+                cpu->eflags = vm_read32(cpu->regs[REG_ESP]);
+                cpu->regs[REG_ESP] += 4;
+            }
+            return 1;
 
         /* ALU AL/eAX, imm (0x04,0x05,...0x3C,0x3D) */
         case 0x04: case 0x0C: case 0x14: case 0x1C:
@@ -782,24 +870,26 @@ static uint32_t handle_1byte(cpu_state_t *cpu, uint8_t opcode)
         }
         case 0x05: case 0x0D: case 0x15: case 0x1D:
         case 0x25: case 0x2D: case 0x35: case 0x3D: {
-            operand_t dst = {.type=0, .reg_idx=REG_EAX, .size=4};
-            operand_t src = {.type=2, .imm_val=fetch32(cpu), .size=4};
+            operand_t dst = {.type=0, .reg_idx=REG_EAX, .size=opsize};
+            operand_t src = {.type=2, .size=opsize,
+                             .imm_val=(opsize == 2) ? fetch16(cpu) : fetch32(cpu)};
             return exec_arith(cpu, &dst, &src, (opcode >> 3) & 7);
         }
 
         /* PUSH imm32 / PUSH imm8 */
-        case 0x68: return exec_push(cpu, &(operand_t){.type=2, .imm_val=fetch32(cpu), .size=4});
-        case 0x6A: return exec_push(cpu, &(operand_t){.type=2,
-                          .imm_val=(uint32_t)(int32_t)(int8_t)fetch8(cpu), .size=4});
+        case 0x68: return exec_push(cpu, &(operand_t){.type=2, .size=opsize,
+                          .imm_val=(opsize == 2) ? fetch16(cpu) : fetch32(cpu)});
+        case 0x6A: return exec_push(cpu, &(operand_t){.type=2, .size=opsize,
+                          .imm_val=(uint32_t)(int32_t)(int8_t)fetch8(cpu)});
 
         /* MOV AL/eAX <-> moffs32 */
         case 0xA0: case 0xA1: {
-            operand_t dst = {.type=0, .reg_idx=REG_EAX, .size=(opcode & 1) ? 4 : 1};
+            operand_t dst = {.type=0, .reg_idx=REG_EAX, .size=(opcode & 1) ? opsize : 1};
             operand_t src = {.type=1, .mem_addr=fetch32(cpu) + g_seg_base, .size=dst.size};
             return exec_mov(cpu, &dst, &src);
         }
         case 0xA2: case 0xA3: {
-            operand_t src = {.type=0, .reg_idx=REG_EAX, .size=(opcode & 1) ? 4 : 1};
+            operand_t src = {.type=0, .reg_idx=REG_EAX, .size=(opcode & 1) ? opsize : 1};
             operand_t dst = {.type=1, .mem_addr=fetch32(cpu) + g_seg_base, .size=src.size};
             return exec_mov(cpu, &dst, &src);
         }
@@ -807,12 +897,13 @@ static uint32_t handle_1byte(cpu_state_t *cpu, uint8_t opcode)
         /* TEST AL/eAX, imm */
         case 0xA8: {
             uint32_t a = cpu->regs[REG_EAX] & 0xFF, b = fetch8(cpu);
-            update_flags_logic32(cpu, a & b);
+            update_flags_logic(cpu, a & b, 1);
             return 1;
         }
         case 0xA9: {
-            uint32_t a = cpu->regs[REG_EAX], b = fetch32(cpu);
-            update_flags_logic32(cpu, a & b);
+            uint32_t a = cpu->regs[REG_EAX] & (opsize == 2 ? 0xFFFF : 0xFFFFFFFF);
+            uint32_t b = (opsize == 2) ? fetch16(cpu) : fetch32(cpu);
+            update_flags_logic(cpu, a & b, opsize);
             return 1;
         }
 
@@ -839,9 +930,25 @@ static uint32_t handle_1byte(cpu_state_t *cpu, uint8_t opcode)
             return 1;
         }
 
-        /* CWDE / CDQ */
-        case 0x98: cpu->regs[REG_EAX] = (uint32_t)(int32_t)(int16_t)(cpu->regs[REG_EAX] & 0xFFFF); return 1;
-        case 0x99: cpu->regs[REG_EDX] = ((int32_t)cpu->regs[REG_EAX] < 0) ? 0xFFFFFFFFu : 0; return 1;
+        /* CBW/CWDE, CWD/CDQ */
+        case 0x98:
+            if (opsize == 2) {
+                int8_t al = (int8_t)(cpu->regs[REG_EAX] & 0xFF);
+                cpu->regs[REG_EAX] = (cpu->regs[REG_EAX] & 0xFFFF0000u) |
+                                     (uint16_t)(int16_t)al;
+            } else {
+                cpu->regs[REG_EAX] = (uint32_t)(int32_t)(int16_t)(cpu->regs[REG_EAX] & 0xFFFF);
+            }
+            return 1;
+        case 0x99:
+            if (opsize == 2) {
+                int16_t ax = (int16_t)(cpu->regs[REG_EAX] & 0xFFFF);
+                cpu->regs[REG_EDX] = (cpu->regs[REG_EDX] & 0xFFFF0000u) |
+                                     (uint16_t)(ax < 0 ? 0xFFFF : 0);
+            } else {
+                cpu->regs[REG_EDX] = ((int32_t)cpu->regs[REG_EAX] < 0) ? 0xFFFFFFFFu : 0;
+            }
+            return 1;
 
         /* LEAVE */
         case 0xC9:
@@ -855,11 +962,11 @@ static uint32_t handle_1byte(cpu_state_t *cpu, uint8_t opcode)
     return 0; /* No implementado */
 }
 
-static uint32_t handle_2byte(cpu_state_t *cpu, uint8_t opcode)
+static uint32_t handle_2byte(cpu_state_t *cpu, uint8_t opcode, int opsize)
 {
     /* Peek del ModRM: decode_modrm() es quien lo consume (no fetch doble). */
     uint8_t modrm = vm_read8(cpu->eip);
-    int osize = (opcode & 1) ? 4 : 1;   /* x0/x2 = byte, x1/x3 = dword */
+    int osize = (opcode & 1) ? opsize : 1;   /* x0/x2 = byte, x1/x3 = word/dword */
     operand_t dst = decode_modrm(cpu, osize);
     int reg = get_reg(modrm);
     operand_t src = {.type = 0, .reg_idx = reg, .size = osize};
@@ -894,7 +1001,7 @@ static uint32_t handle_2byte(cpu_state_t *cpu, uint8_t opcode)
         case 0x84: case 0x85: {
             uint32_t a = read_operand(cpu, &dst);
             uint32_t b = read_operand(cpu, &src);
-            update_flags_logic32(cpu, a & b);
+            update_flags_logic(cpu, a & b, dst.size);
             return 1;
         }
         /* XCHG r/m, r */
@@ -910,9 +1017,9 @@ static uint32_t handle_2byte(cpu_state_t *cpu, uint8_t opcode)
 
         /* MOV r/m, imm */
         case 0xC6: case 0xC7: {
-            operand_t op = {.type = 2, .size = osize,
-                            .imm_val = (opcode == 0xC6)
-                                       ? (fetch8(cpu) & 0xFF) : fetch32(cpu)};
+            uint32_t imm = (opcode == 0xC6) ? (fetch8(cpu) & 0xFF)
+                          : (osize == 2) ? fetch16(cpu) : fetch32(cpu);
+            operand_t op = {.type = 2, .size = osize, .imm_val = imm};
             return exec_mov(cpu, &dst, &op);
         }
 
@@ -998,7 +1105,7 @@ static uint32_t handle_imm_op(cpu_state_t *cpu, uint8_t opcode, int size)
                     uint32_t imm = (size == 1) ? fetch8(cpu)
                                  : (size == 2) ? fetch16(cpu) : fetch32(cpu);
                     uint32_t a = read_operand(cpu, &dst);
-                    update_flags_logic32(cpu, a & imm);
+                    update_flags_logic(cpu, a & imm, size);
                     return 1;
                 }
                 case 2: {                  /* NOT */
@@ -1007,14 +1114,133 @@ static uint32_t handle_imm_op(cpu_state_t *cpu, uint8_t opcode, int size)
                     return 1;
                 }
                 case 3: {                  /* NEG */
-                    uint32_t a = read_operand(cpu, &dst);
-                    uint32_t r = (uint32_t)(-(int32_t)a);
+                    uint32_t a = read_operand(cpu, &dst) & size_mask(size);
+                    uint32_t r = (uint32_t)(0u - a) & size_mask(size);
+                    update_flags_arith(cpu, r, 0, a, size, 1, 0);
                     cpu_set_flag(cpu, FLAG_CF, a != 0);
-                    update_flags_logic32(cpu, r);
                     write_operand(cpu, &dst, r);
                     return 1;
                 }
-                default: break;            /* MUL/IMUL/DIV/IDIV: pendiente */
+                case 4: {                  /* MUL r/m */
+                    if (size == 1) {
+                        uint16_t p = (uint16_t)(cpu->regs[REG_EAX] & 0xFF) *
+                                     (uint16_t)read_operand(cpu, &dst);
+                        cpu->regs[REG_EAX] = (cpu->regs[REG_EAX] & 0xFFFF0000u) | p;
+                        cpu_set_flag(cpu, FLAG_CF, (p >> 8) != 0);
+                        cpu_set_flag(cpu, FLAG_OF, (p >> 8) != 0);
+                    } else if (size == 2) {
+                        uint32_t p = (uint32_t)(cpu->regs[REG_EAX] & 0xFFFF) *
+                                     (uint32_t)(read_operand(cpu, &dst) & 0xFFFF);
+                        cpu->regs[REG_EAX] = (cpu->regs[REG_EAX] & 0xFFFF0000u) | (p & 0xFFFF);
+                        cpu->regs[REG_EDX] = (cpu->regs[REG_EDX] & 0xFFFF0000u) | (p >> 16);
+                        cpu_set_flag(cpu, FLAG_CF, (p >> 16) != 0);
+                        cpu_set_flag(cpu, FLAG_OF, (p >> 16) != 0);
+                    } else {
+                        uint64_t p = (uint64_t)cpu->regs[REG_EAX] *
+                                     (uint64_t)read_operand(cpu, &dst);
+                        cpu->regs[REG_EAX] = (uint32_t)p;
+                        cpu->regs[REG_EDX] = (uint32_t)(p >> 32);
+                        cpu_set_flag(cpu, FLAG_CF, cpu->regs[REG_EDX] != 0);
+                        cpu_set_flag(cpu, FLAG_OF, cpu->regs[REG_EDX] != 0);
+                    }
+                    return 1;
+                }
+                case 5: {                  /* IMUL r/m (un operando, con signo) */
+                    if (size == 1) {
+                        int16_t p = (int16_t)(int8_t)(cpu->regs[REG_EAX] & 0xFF) *
+                                    (int16_t)(int8_t)read_operand(cpu, &dst);
+                        cpu->regs[REG_EAX] = (cpu->regs[REG_EAX] & 0xFFFF0000u) | (uint16_t)p;
+                        int of = !(p == (int16_t)(int8_t)p);
+                        cpu_set_flag(cpu, FLAG_CF, of);
+                        cpu_set_flag(cpu, FLAG_OF, of);
+                    } else if (size == 2) {
+                        int32_t p = (int32_t)(int16_t)(cpu->regs[REG_EAX] & 0xFFFF) *
+                                    (int32_t)(int16_t)read_operand(cpu, &dst);
+                        cpu->regs[REG_EAX] = (cpu->regs[REG_EAX] & 0xFFFF0000u) | (uint16_t)p;
+                        cpu->regs[REG_EDX] = (cpu->regs[REG_EDX] & 0xFFFF0000u) | (uint16_t)(p >> 16);
+                        int of = !(p == (int32_t)(int16_t)p);
+                        cpu_set_flag(cpu, FLAG_CF, of);
+                        cpu_set_flag(cpu, FLAG_OF, of);
+                    } else {
+                        int64_t p = (int64_t)(int32_t)cpu->regs[REG_EAX] *
+                                    (int64_t)(int32_t)read_operand(cpu, &dst);
+                        cpu->regs[REG_EAX] = (uint32_t)p;
+                        cpu->regs[REG_EDX] = (uint32_t)(p >> 32);
+                        int of = !(p == (int64_t)(int32_t)p);
+                        cpu_set_flag(cpu, FLAG_CF, of);
+                        cpu_set_flag(cpu, FLAG_OF, of);
+                    }
+                    return 1;
+                }
+                case 6: {                  /* DIV r/m (sin signo) */
+                    if (size == 1) {
+                        uint32_t div = read_operand(cpu, &dst) & 0xFF;
+                        uint32_t n = cpu->regs[REG_EAX] & 0xFFFF;
+                        if (div == 0 || (n / div) > 0xFF) {
+                            cpu_raise_exception(cpu, 0, 0);
+                            return 1;
+                        }
+                        cpu->regs[REG_EAX] = (cpu->regs[REG_EAX] & 0xFFFF0000u) |
+                                             ((n % div) << 8) | (n / div);
+                    } else if (size == 2) {
+                        uint32_t div = read_operand(cpu, &dst) & 0xFFFF;
+                        uint32_t n = ((cpu->regs[REG_EDX] & 0xFFFF) << 16) |
+                                     (cpu->regs[REG_EAX] & 0xFFFF);
+                        if (div == 0 || (n / div) > 0xFFFF) {
+                            cpu_raise_exception(cpu, 0, 0);
+                            return 1;
+                        }
+                        cpu->regs[REG_EAX] = (cpu->regs[REG_EAX] & 0xFFFF0000u) | (n / div);
+                        cpu->regs[REG_EDX] = (cpu->regs[REG_EDX] & 0xFFFF0000u) | (n % div);
+                    } else {
+                        uint32_t div = read_operand(cpu, &dst);
+                        uint64_t n = ((uint64_t)cpu->regs[REG_EDX] << 32) | cpu->regs[REG_EAX];
+                        if (div == 0 || (n / div) > 0xFFFFFFFFu) {
+                            cpu_raise_exception(cpu, 0, 0);
+                            return 1;
+                        }
+                        cpu->regs[REG_EAX] = (uint32_t)(n / div);
+                        cpu->regs[REG_EDX] = (uint32_t)(n % div);
+                    }
+                    return 1;
+                }
+                case 7: {                  /* IDIV r/m (con signo) */
+                    if (size == 1) {
+                        int32_t div = (int8_t)read_operand(cpu, &dst);
+                        int32_t n = (int16_t)(cpu->regs[REG_EAX] & 0xFFFF);
+                        if (div == 0 || (n / div) > 127 || (n / div) < -128) {
+                            cpu_raise_exception(cpu, 0, 0);
+                            return 1;
+                        }
+                        int32_t q = n / div, r = n % div;
+                        cpu->regs[REG_EAX] = (cpu->regs[REG_EAX] & 0xFFFF0000u) |
+                                             (((uint32_t)r & 0xFF) << 8) | ((uint32_t)q & 0xFF);
+                    } else if (size == 2) {
+                        int32_t div = (int16_t)read_operand(cpu, &dst);
+                        int32_t n = (int32_t)(((cpu->regs[REG_EDX] & 0xFFFF) << 16) |
+                                              (cpu->regs[REG_EAX] & 0xFFFF));
+                        if (div == 0 || (n / div) > 32767 || (n / div) < -32768) {
+                            cpu_raise_exception(cpu, 0, 0);
+                            return 1;
+                        }
+                        int32_t q = n / div, r = n % div;
+                        cpu->regs[REG_EAX] = (cpu->regs[REG_EAX] & 0xFFFF0000u) | ((uint32_t)q & 0xFFFF);
+                        cpu->regs[REG_EDX] = (cpu->regs[REG_EDX] & 0xFFFF0000u) | ((uint32_t)r & 0xFFFF);
+                    } else {
+                        int32_t div = (int32_t)read_operand(cpu, &dst);
+                        int64_t n = (int64_t)(((uint64_t)cpu->regs[REG_EDX] << 32) |
+                                              cpu->regs[REG_EAX]);
+                        if (div == 0 || (n / div) > 2147483647LL || (n / div) < -2147483648LL) {
+                            cpu_raise_exception(cpu, 0, 0);
+                            return 1;
+                        }
+                        int64_t q = n / div, r = n % div;
+                        cpu->regs[REG_EAX] = (uint32_t)q;
+                        cpu->regs[REG_EDX] = (uint32_t)r;
+                    }
+                    return 1;
+                }
+                default: break;
             }
             break;
 
@@ -1513,19 +1739,44 @@ extern int      g_hle_count;
  * Dispatcher principal
  * ============================================================ */
 /* Heap simple para las llamadas HLE de memoria del kernel. Vive en RAM
- * huésped por encima de la imagen XBE (que acaba en ~0x238B20) y por debajo
- * de las celdas de datos (0x03E00000). */
-#define HLE_HEAP_BASE   0x02400000u
+ * huésped por encima de las imágenes XBE (Halo acaba en ~0x003B47A0,
+ * Tetris en ~0x00230000) y por debajo de las pilas de hilos y las celdas
+ * de datos (0x03E00000). */
+#define HLE_HEAP_BASE   0x00800000u
+#define HLE_HEAP_LIMIT  0x03B00000u
 static uint32_t g_hle_heap = HLE_HEAP_BASE;
 
 static uint32_t hle_alloc(uint32_t size)
 {
     if (size == 0) size = 16;
     size = (size + 15u) & ~15u;
-    if (g_hle_heap + size >= HLE_DATA_BASE) return 0;
+    if (g_hle_heap + size >= HLE_HEAP_LIMIT) return 0;
     uint32_t p = g_hle_heap;
     g_hle_heap += size;
     return p;   /* la RAM ya está a cero */
+}
+
+/* NtAllocateVirtualMemory: reserva/compromete memoria huésped. Si el
+ * llamador pide una dirección concreta (p.ej. recommit de una reserva)
+ * se respeta; si no, se asigna con el bump allocator. */
+static uint32_t hle_vm_alloc(uint32_t size, uint32_t requested)
+{
+    if (size == 0) size = 0x1000;
+    size = (size + 0xFFFu) & ~0xFFFu;
+
+    if (requested) {
+        uint32_t base = requested & ~0xFFFu;
+        if (base >= HLE_HEAP_BASE && base + size <= HLE_HEAP_LIMIT) {
+            if (base >= g_hle_heap) g_hle_heap = base + size;
+            /* base < g_hle_heap => recommit de una reserva ya existente */
+            memset(vm_translate(base), 0, size);
+            return base;
+        }
+    }
+
+    uint32_t p = hle_alloc(size);
+    if (p) memset(vm_translate(p), 0, size);
+    return p;
 }
 
 /* ============================================================
@@ -1757,6 +2008,30 @@ static uint32_t hle_stub_call(cpu_state_t *cpu)
     case 178:                /* MmPersistContiguousMemory(addr,size,persist) */
         result = 1;          /* TRUE */
         break;
+    case 184: {              /* NtAllocateVirtualMemory(Base,ZeroBits,Size,Type,Protect) */
+        uint32_t base_ptr = a[0];
+        uint32_t size_ptr = a[2];
+        uint32_t size = size_ptr ? vm_read32(size_ptr) : 0;
+        uint32_t req = base_ptr ? vm_read32(base_ptr) : 0;
+        if (size == 0) size = 0x1000;
+        uint32_t p = hle_vm_alloc(size, req);
+        if (p) {
+            if (base_ptr) vm_write32(base_ptr, p);
+            if (size_ptr) vm_write32(size_ptr, (size + 0xFFFu) & ~0xFFFu);
+            result = 0;              /* STATUS_SUCCESS */
+        } else {
+            result = 0xC0000017u;    /* STATUS_NO_MEMORY */
+        }
+        break;
+    }
+    case 199:                /* NtFreeVirtualMemory(Base,Size*,FreeType) */
+        if (a[1]) vm_write32(a[1], 0);
+        result = 0;
+        break;
+    case 204:                /* NtProtectVirtualMemory(Base,Size*,New,Old*) */
+        if (a[3]) vm_write32(a[3], 4);   /* PAGE_READWRITE */
+        result = 0;
+        break;
     case 255:                /* PsCreateSystemThreadEx(...) */
         spawn = 1;
         result = 0;          /* STATUS_SUCCESS */
@@ -1818,6 +2093,23 @@ uint32_t cpu_step(cpu_state_t *cpu)
         return hle_stub_call(cpu);
     }
 
+    /* The XBE's ExAllocatePoolWithTag has entry at BD808 (stack probe) that
+     * incorrectly RETs instead of falling through to the real impl at BD852.
+     * We patch the RET at BD840 to JMP BD852 so the stack probe runs then
+     * falls through to the real function with the correct stack frame. */
+    static int bd808_patched = 0;
+    if (!bd808_patched) {
+        uint8_t *p = vm_translate(0xBD840);
+        if (p && p[0] == 0xC3) {  // RET
+            // Patch RET (C3) to JMP rel32 to BD852 (E9 0D 00 00 00)
+            p[0] = 0xE9;
+            *(int32_t*)(p+1) = 0x0000000D;  // BD852 - (BD840+5) = 0xD
+            bd808_patched = 1;
+            ps3Log("[CPU] Patched BD840 RET -> JMP BD852");
+            ps3LogFlush();
+        }
+    }
+
     /* Si EIP cae fuera de la RAM mapeada, no ejecutar basura: saltar la instrucción
      * y registrar el destino (import/enlace aún sin resolver). */
     if (!vm_translate(cpu->eip)) {
@@ -1872,7 +2164,7 @@ uint32_t cpu_step(cpu_state_t *cpu)
     
     /* Opcode de 1 byte: handle_1byte sólo consume bytes en casos
      * implementados; si no lo reconoce devuelve 0 y sigue el resto. */
-    cycles = handle_1byte(cpu, opcode);
+    cycles = handle_1byte(cpu, opcode, opsize);
     if (cycles) return cycles;
     
     /* Opcode de 2 bytes (0x0F escape) */
@@ -1899,7 +2191,7 @@ uint32_t cpu_step(cpu_state_t *cpu)
     if (((opcode & 0xC0) == 0x00 && (opcode & 0x07) <= 0x03) ||
         (opcode >= 0x84 && opcode <= 0x8F) ||
         opcode == 0xFE || opcode == 0xFF) {
-        cycles = handle_2byte(cpu, opcode);
+        cycles = handle_2byte(cpu, opcode, opsize);
         if (cycles) return cycles;
     }
     
