@@ -21,6 +21,7 @@
 #include <sys/systime.h>
 #include <sysutil/sysutil.h>
 #include <sysutil/video.h>
+#include <sys/stat.h>
 #include <io/pad.h>
 #include <rsx/rsx.h>
 #include <rsx/gcm_sys.h>
@@ -986,6 +987,13 @@ static void draw_about(uint32_t *fb) {
 }
 
 /* ============================================================
+ * Boot video fade-in state (video playback simplified for now)
+ * ============================================================ */
+static bool g_boot_video_played = false;
+static uint64_t g_fade_start_us = 0;
+static const uint64_t FADE_DURATION_US = 1000000; /* 1 segundo */
+
+/* ============================================================
  * MAIN
  * ============================================================ */
 int main(int argc, char **argv) {
@@ -1038,6 +1046,9 @@ int main(int argc, char **argv) {
 
     ps3SetStage("MAIN_LOOP");
     ps3Log("[BOOT] dashboard listo");
+
+    g_boot_video_played = true;
+    g_fade_start_us = now_us();
 
     while (run) {
         sysUtilCheckCallback();
@@ -1221,6 +1232,28 @@ int main(int argc, char **argv) {
 
         /* draw_toast(fb);
         draw_loading_screen(fb); */
+
+        /* Fade-in después del video de boot */
+        if (g_boot_video_played) {
+            uint64_t elapsed = now_us() - g_fade_start_us;
+            if (elapsed < FADE_DURATION_US) {
+                uint32_t alpha = 255 - (uint32_t)((elapsed * 255ULL) / FADE_DURATION_US);
+                /* Dibujar overlay negro con alpha */
+                for (int y = 0; y < FB_H; y++) {
+                    uint32_t *row = fb + y * FB_W;
+                    for (int x = 0; x < FB_W; x++) {
+                        uint32_t pixel = row[x];
+                        uint32_t r = (pixel >> 16) & 0xFF;
+                        uint32_t g = (pixel >> 8) & 0xFF;
+                        uint32_t b = pixel & 0xFF;
+                        r = (r * (255 - alpha) + 0 * alpha) / 255;
+                        g = (g * (255 - alpha) + 0 * alpha) / 255;
+                        b = (b * (255 - alpha) + 0 * alpha) / 255;
+                        row[x] = (r << 16) | (g << 8) | b;
+                    }
+                }
+            }
+        }
 
         uint64_t t = now_us();
         fpsFrames++;
