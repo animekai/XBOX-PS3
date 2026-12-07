@@ -1047,10 +1047,41 @@ int main(int argc, char **argv) {
     ps3SetStage("MAIN_LOOP");
     ps3Log("[BOOT] dashboard listo");
 
-    g_boot_video_played = true;
-    g_fade_start_us = now_us();
+    /* Boot sequence: delay 10s -> video 10s -> fade 1s -> dashboard */
+    enum { BOOT_DELAY, BOOT_VIDEO, BOOT_FADE, BOOT_DONE } boot_phase = BOOT_DELAY;
+    uint64_t phase_start = now_us();
+    const uint64_t DELAY_DURATION_US = 10000000;  /* 10s */
+    const uint64_t VIDEO_DURATION_US = 10000000;  /* 10s */
+    const uint64_t FADE_DURATION_US = 1000000;    /* 1s */
+
+    ps3Log("[BOOT] Iniciando secuencia: delay 10s -> video 10s -> fade 1s");
 
     while (run) {
+        uint64_t now_time = now_us();
+        uint64_t elapsed = now_time - phase_start;
+
+        /* Handle boot phases with frame rendering */
+        if (boot_phase == BOOT_DELAY) {
+            if (elapsed >= DELAY_DURATION_US) {
+                boot_phase = BOOT_VIDEO;
+                phase_start = now_time;
+                ps3Log("[BOOT] Delay completado, iniciando video...");
+            }
+        } else if (boot_phase == BOOT_VIDEO) {
+            if (elapsed >= VIDEO_DURATION_US) {
+                boot_phase = BOOT_FADE;
+                phase_start = now_time;
+                ps3Log("[BOOT] Video completado, iniciando fade-in...");
+            }
+        } else if (boot_phase == BOOT_FADE) {
+            if (elapsed >= FADE_DURATION_US) {
+                boot_phase = BOOT_DONE;
+                ps3Log("[BOOT] Fade-in completado");
+            }
+        }
+
+        sysUtilCheckCallback();
+        ioPadGetInfo(&g_pinfo);
         sysUtilCheckCallback();
         ioPadGetInfo(&g_pinfo);
 
@@ -1184,7 +1215,72 @@ int main(int argc, char **argv) {
         bool beat = (now_us() / 500000ULL) & 1u;
         uint32_t *fb = buf[curBuf];
 
-        if (g_emulating) {
+        /* Boot sequence rendering */
+        if (boot_phase != BOOT_DONE) {
+            /* Render boot progress screen */
+            draw_background(fb);
+            
+            if (boot_phase == BOOT_DELAY) {
+                uint64_t elapsed = now_us() - phase_start;
+                int remaining = (int)((DELAY_DURATION_US - elapsed) / 1000000) + 1;
+                char msg[64];
+                snprintf(msg, sizeof(msg), "Sincronizando monitor... %ds", remaining);
+                txt(fb, COL_LIME, FB_W/2 - 140, FB_H/2 - 40, 3, msg);
+                txt(fb, COL_DIM, FB_W/2 - 180, FB_H/2 + 20, 2, "Por favor espere mientras el monitor sincroniza HDMI...");
+            } else if (boot_phase == BOOT_VIDEO) {
+                uint64_t elapsed = now_us() - phase_start;
+                int elapsed_s = (int)(elapsed / 1000000);
+                float pulse = 0.5f + 0.5f * sinf(elapsed * 0.00001f);
+                char msg[64];
+                snprintf(msg, sizeof(msg), "Cargando Xbox... %ds / 10s", elapsed_s);
+                txt(fb, COL_LIME, FB_W/2 - 160, FB_H/2 - 60, 3, "XBOX");
+                txt(fb, COL_TEXT, FB_W/2 - 120, FB_H/2 + 20, 2, msg);
+                /* Animated progress bar */
+                int bar_w = (int)((elapsed * 500ULL) / VIDEO_DURATION_US);
+                int bar_x = FB_W/2 - 250;
+                int bar_y = FB_H/2 + 50;
+                for (int y = bar_y; y < bar_y + 20; y++) {
+                    uint32_t *row = fb + y * FB_W;
+                    for (int x = FB_W/2 - 250; x < FB_W/2 - 250 + bar_w; x++) row[x] = COL_LIME;
+                }
+                /* Pulsing Xbox logo */
+                uint32_t logo_color = (uint32_t)(COL_GREEN * pulse);
+                txt(fb, logo_color, FB_W/2 - 60, FB_H/2 - 60, 4, "XBOX");
+            } else if (boot_phase == BOOT_FADE) {
+                /* Fade from black - dashboard with alpha */
+                draw_background(fb);
+                draw_header(fb);
+                if (g_detail) {
+                    draw_detail(fb);
+                } else {
+                    switch (g_tab) {
+                        case 0: draw_dashboard(fb, time(NULL)); break;
+                        case 1: draw_games(fb); break;
+                        case 2: draw_memory(fb); break;
+                        case 3: draw_settings(fb); break;
+                        case 4: draw_online(fb); break;
+                        default: draw_about(fb); break;
+                    }
+                }
+                draw_footer(fb, "Cargando...", beat, fpsText);
+                
+                uint64_t elapsed = now_us() - phase_start;
+                uint32_t alpha = 255 - (uint32_t)((elapsed * 255ULL) / FADE_DURATION_US);
+                for (int y = 0; y < FB_H; y++) {
+                    uint32_t *row = fb + y * FB_W;
+                    for (int x = 0; x < FB_W; x++) {
+                        uint32_t pixel = row[x];
+                        uint32_t r = (pixel >> 16) & 0xFF;
+                        uint32_t g = (pixel >> 8) & 0xFF;
+                        uint32_t b = pixel & 0xFF;
+                        r = (r * (255 - alpha)) / 255;
+                        g = (g * (255 - alpha)) / 255;
+                        b = (b * (255 - alpha)) / 255;
+                        row[x] = (r << 16) | (g << 8) | b;
+                    }
+                }
+            }
+        } else if (g_emulating) {
             /* Modo emulacion: ejecutar frame y blit */
             draw_background(fb);
             emu_run_frame();
@@ -1226,31 +1322,6 @@ int main(int argc, char **argv) {
                     default: draw_about(fb);
                             draw_footer(fb, "L1/R1: PESTANA   START + SELECT: SALIR", beat, fpsText);
                             break;
-                }
-            }
-        }
-
-        /* draw_toast(fb);
-        draw_loading_screen(fb); */
-
-        /* Fade-in después del video de boot */
-        if (g_boot_video_played) {
-            uint64_t elapsed = now_us() - g_fade_start_us;
-            if (elapsed < FADE_DURATION_US) {
-                uint32_t alpha = 255 - (uint32_t)((elapsed * 255ULL) / FADE_DURATION_US);
-                /* Dibujar overlay negro con alpha */
-                for (int y = 0; y < FB_H; y++) {
-                    uint32_t *row = fb + y * FB_W;
-                    for (int x = 0; x < FB_W; x++) {
-                        uint32_t pixel = row[x];
-                        uint32_t r = (pixel >> 16) & 0xFF;
-                        uint32_t g = (pixel >> 8) & 0xFF;
-                        uint32_t b = pixel & 0xFF;
-                        r = (r * (255 - alpha) + 0 * alpha) / 255;
-                        g = (g * (255 - alpha) + 0 * alpha) / 255;
-                        b = (b * (255 - alpha) + 0 * alpha) / 255;
-                        row[x] = (r << 16) | (g << 8) | b;
-                    }
                 }
             }
         }
