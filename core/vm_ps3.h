@@ -93,6 +93,9 @@ void vm_unmap_section(uint32_t guest_va, size_t size);
 #define NV_USER_DMA_PUT         0x800040u
 #define NV_USER_DMA_GET         0x800044u
 #define NV_USER_REF             0x800048u
+#define NV_USER_DMA_PUT1        0x800080u  /* Channel 1 */
+#define NV_USER_DMA_PUT2        0x8000C0u  /* Channel 2 */
+#define NV_USER_DMA_PUT3        0x800100u  /* Channel 3 */
 
 /* MMIO write handler: returns 1 if handled (don't write to RAM), 0 if not in MMIO range */
 int nv2a_mmio_write32(uint32_t guest_va, uint32_t val);
@@ -104,6 +107,9 @@ extern volatile uint32_t g_nv2a_flip_addr;
 /* NV2A clear colors (updated by MMIO handler) */
 extern uint32_t g_nv2a_clear_color;
 extern uint32_t g_nv2a_clear_zstencil;
+
+/* Video mode from AvSetDisplayMode */
+extern uint32_t g_av_mode;
 
 /* ============================================================
  * Helpers de acceso Little-Endian (Xbox es LE, PPU es BE)

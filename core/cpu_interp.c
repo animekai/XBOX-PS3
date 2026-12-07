@@ -1996,6 +1996,17 @@ static uint32_t hle_stub_call(cpu_state_t *cpu)
     int spawn = 0;
     int do_yield = 0;
     switch (ord) {
+    case 3:                  /* AvSetDisplayMode(mode) - configure video mode for D3D8 */
+        {
+            uint32_t mode = a[0];
+            ps3Log("[HLE] AvSetDisplayMode(0x%08X)", mode);
+            ps3LogFlush();
+            /* Store video mode for NV2A HLE */
+            extern uint32_t g_av_mode;
+            g_av_mode = mode;
+            result = 0;  /* STATUS_SUCCESS */
+        }
+        break;
     case 14:                 /* ExAllocatePool(size) */
     case 15:                 /* ExAllocatePoolWithTag(size, tag) */
     case 165:                /* MmAllocateContiguousMemory(size) */

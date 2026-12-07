@@ -138,6 +138,7 @@ static uint32_t g_pgraph_fifo = 0;
 /* Exported for frontend clear/swap */
 uint32_t g_nv2a_clear_color = 0xFF000000;
 uint32_t g_nv2a_clear_zstencil = 0x00FFFFFF;
+uint32_t g_av_mode = 0;  /* Video mode from AvSetDisplayMode */
 
 /* Flip signal (defined in frontend) */
 volatile int g_nv2a_flip_pending = 0;
@@ -268,6 +269,11 @@ static void nv2a_decode_pushbuffer(void)
 /* NV2A MMIO write handler: intercept writes to GPU registers */
 int nv2a_mmio_write32(uint32_t guest_va, uint32_t val)
 {
+    /* Debug: log ALL calls to see if we ever get here */
+    if (guest_va >= 0xFC000000 && guest_va < 0xFE000000) {
+        ps3Log("[NV2A] DEBUG: called with 0x%08X = 0x%08X", guest_va, val);
+        ps3LogFlush();
+    }
     if (guest_va < NV2A_BASE || guest_va >= NV2A_BASE + NV2A_SIZE) {
         return 0; /* Not in NV2A range */
     }
@@ -285,6 +291,28 @@ int nv2a_mmio_write32(uint32_t guest_va, uint32_t val)
         ps3LogFlush();
         /* Decode pushbuffer from GET to PUT */
         nv2a_decode_pushbuffer();
+        break;
+
+    case NV_USER_DMA_PUT:
+        g_pfifo_put = val;
+        ps3Log("[NV2A] NV_USER_DMA_PUT (ch0) = 0x%08X (kick pushbuffer, GET=0x%08X)", val, g_pfifo_get);
+        ps3LogFlush();
+        nv2a_decode_pushbuffer();
+        break;
+
+    case NV_USER_DMA_PUT1:
+        ps3Log("[NV2A] NV_USER_DMA_PUT1 (ch1) = 0x%08X", val);
+        ps3LogFlush();
+        break;
+
+    case NV_USER_DMA_PUT2:
+        ps3Log("[NV2A] NV_USER_DMA_PUT2 (ch2) = 0x%08X", val);
+        ps3LogFlush();
+        break;
+
+    case NV_USER_DMA_PUT3:
+        ps3Log("[NV2A] NV_USER_DMA_PUT3 (ch3) = 0x%08X", val);
+        ps3LogFlush();
         break;
 
     case NV_PFIFO_CACHE1_DMA_GET:
@@ -333,6 +361,8 @@ int nv2a_mmio_write32(uint32_t guest_va, uint32_t val)
         break;
 
     default:
+        ps3Log("[NV2A] Unknown register write: 0x%08X = 0x%08X (off=0x%05X)", guest_va, val, off);
+        ps3LogFlush();
         break;
     }
 
