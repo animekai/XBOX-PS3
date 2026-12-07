@@ -132,7 +132,7 @@ static uint32_t g_pfifo_put = 0;
 static uint32_t g_pfifo_get = 0;
 static uint32_t g_pfifo_instance = 0;
 static uint32_t g_pgraph_surface = 0;
-static uint32_t g_pcrct_start = 0;
+uint32_t g_pcrct_start = 0;  /* Exported for XePresent/XeFlip HLE */
 static uint32_t g_pgraph_fifo = 0;
 
 /* Exported for frontend clear/swap */
@@ -145,7 +145,7 @@ volatile int g_nv2a_flip_pending = 0;
 volatile uint32_t g_nv2a_flip_addr = 0;
 
 /* Frontend globals (avoid circular include) */
-static xbox_core_t *g_nv2a_core = NULL;
+xbox_core_t *g_nv2a_core = NULL;
 
 void nv2a_set_core(xbox_core_t *core)
 {
@@ -154,7 +154,9 @@ void nv2a_set_core(xbox_core_t *core)
 
 /* ============================================================
  * NV2A Pushbuffer decode (minimal)
- * ============================================================ */
+ * ============================================================
+ * Exported for XeSubmitCommandBuffer HLE
+ */
 /* NV2A method offsets (from xbased) */
 #define NV01_SUBCHANNEL            0x0000  /* SetObject: class, chID */
 #define NV11_SET_SURFACE_FORMAT    0x0180  /* color_fmt, depth_fmt, swizzle */
@@ -170,7 +172,7 @@ void nv2a_set_core(xbox_core_t *core)
 #define KELVIN_BEGIN_END              0x0300
 #define KELVIN_DRAW_ARRAYS            0x0304
 
-static void nv2a_decode_pushbuffer(void)
+void nv2a_decode_pushbuffer(void)
 {
     if (g_pfifo_get == g_pfifo_put) return;
 

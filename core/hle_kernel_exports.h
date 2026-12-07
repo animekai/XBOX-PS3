@@ -379,6 +379,20 @@ static const hle_export_t hle_exports[] = {
     {376, 0, 0, "MmDbgQueryAvailablePages"},
     {377, 0, 8, "MmDbgReleaseAddress"},
     {378, 0, 8, "MmDbgWriteCheck"},
+
+    /* Xe graphics kernel exports (D3D8 static library uses these) */
+    {400, 0, 16, "XeSubmitCommandBuffer"},     /* submit pushbuffer to GPU */
+    {401, 0, 8,  "XePresent"},                 /* present/flip surface */
+    {402, 0, 4,  "XeFlip"},                    /* legacy flip */
+    {403, 0, 24, "XeSetDisplayMode"},          /* set video mode (real) */
+    {404, 0, 12, "XeClear"},                   /* clear surface */
+    {405, 0, 20, "XeDraw"},                    /* draw primitives */
+    {406, 0, 8,  "XeGetDisplayMode"},          /* query current mode */
+    {407, 0, 4,  "XeSync"},                    /* sync with GPU */
+    {408, 0, 12, "XeCreateTexture"},           /* texture creation */
+    {409, 0, 8,  "XeDestroyTexture"},          /* texture destruction */
+    {410, 0, 16, "XeLockRect"},                /* lock texture rect */
+    {411, 0, 8,  "XeUnlockRect"},              /* unlock texture rect */
 };
 #define HLE_EXPORT_COUNT (sizeof(hle_exports)/sizeof(hle_exports[0]))
 

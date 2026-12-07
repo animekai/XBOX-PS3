@@ -111,6 +111,12 @@ extern uint32_t g_nv2a_clear_zstencil;
 /* Video mode from AvSetDisplayMode */
 extern uint32_t g_av_mode;
 
+/* NV2A pushbuffer decode (exported for XeSubmitCommandBuffer HLE) */
+extern void nv2a_decode_pushbuffer(void);
+
+/* PCRTC_START shadow (for flip) */
+extern uint32_t g_pcrct_start;
+
 /* ============================================================
  * Helpers de acceso Little-Endian (Xbox es LE, PPU es BE)
  * Úsalos SIEMPRE para leer/escribir datos del huésped.

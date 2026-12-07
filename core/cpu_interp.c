@@ -11,6 +11,7 @@
 
 #include "cpu_interp.h"
 #include "vm_ps3.h"
+#include "xbox_core.h"
 #include "ps3_log.h"
 #include <stdint.h>
 #include <string.h>
@@ -2053,6 +2054,87 @@ static uint32_t hle_stub_call(cpu_state_t *cpu)
     case 238:                /* NtYieldExecution */
         do_yield = 1;
         result = 0;          /* STATUS_SUCCESS (sin APCs) */
+        break;
+
+    /* Xe graphics exports (D3D8 static library uses these) */
+    case 400: {              /* XeSubmitCommandBuffer(cmd_buf, size, fence) */
+        uint32_t pb = a[0];
+        uint32_t sz = a[1];
+        uint32_t fnc = a[2];
+        ps3Log("[HLE] XeSubmitCommandBuffer(pb=0x%08X sz=%u fence=0x%08X)", pb, sz, fnc);
+        ps3LogFlush();
+        /* Decode and execute pushbuffer */
+        extern void nv2a_decode_pushbuffer(void);
+        nv2a_decode_pushbuffer();
+        result = 0;
+        break;
+    }
+    case 401: {              /* XePresent(surface, fence) */
+        ps3Log("[HLE] XePresent(surface=0x%08X fence=0x%08X)", a[0], a[1]);
+        ps3LogFlush();
+        /* Signal flip pending */
+        extern volatile int g_nv2a_flip_pending;
+        extern volatile uint32_t g_nv2a_flip_addr;
+        extern uint32_t g_pcrct_start;
+        g_nv2a_flip_pending = 1;
+        g_nv2a_flip_addr = g_pcrct_start;
+        result = 0;
+        break;
+    }
+    case 402:                /* XeFlip (legacy) */
+        ps3Log("[HLE] XeFlip");
+        ps3LogFlush();
+        extern volatile int g_nv2a_flip_pending;
+        extern uint32_t g_pcrct_start;
+        g_nv2a_flip_pending = 1;
+        result = 0;
+        break;
+    case 403: {              /* XeSetDisplayMode(mode, format, refresh) */
+        uint32_t mode = a[0];
+        ps3Log("[HLE] XeSetDisplayMode(0x%08X)", mode);
+        ps3LogFlush();
+        extern uint32_t g_av_mode;
+        g_av_mode = mode;
+        result = 0;
+        break;
+    }
+    case 404:                /* XeClear(surface, flags, color, z, stencil) */
+        ps3Log("[HLE] XeClear(surf=0x%08X flags=0x%08X color=0x%08X z=%u stencil=%u)",
+               a[0], a[1], a[2], a[3], a[4]);
+        ps3LogFlush();
+        /* Clear framebuffer if color bit set */
+        if (a[1] & 1) {
+            extern uint32_t g_nv2a_clear_color;
+            extern xbox_core_t *g_nv2a_core;
+            extern int xbox_core_get_framebuffer(xbox_core_t *, xbox_frame_t *);
+            xbox_frame_t frame;
+            if (g_nv2a_core && xbox_core_get_framebuffer(g_nv2a_core, &frame) == 0 && frame.framebuffer) {
+                uint32_t w = frame.width, h = frame.height, pitch = frame.pitch / 4;
+                for (uint32_t y = 0; y < h; y++) {
+                    uint32_t *row = frame.framebuffer + y * pitch;
+                    for (uint32_t x = 0; x < w; x++) row[x] = g_nv2a_clear_color;
+                }
+            }
+        }
+        result = 0;
+        break;
+    case 405:                /* XeDraw(prim_type, count, indexed, index_buf, vertex_buf) */
+        ps3Log("[HLE] XeDraw(prim=%u count=%u idx=%u ib=0x%08X vb=0x%08X)",
+               a[0], a[1], a[2], a[3], a[4]);
+        ps3LogFlush();
+        result = 0;
+        break;
+    case 406:                /* XeGetDisplayMode(mode_out) */
+        if (a[0]) {
+            extern uint32_t g_av_mode;
+            vm_write32(a[0], g_av_mode);
+        }
+        result = 0;
+        break;
+    case 407:                /* XeSync(fence) */
+        ps3Log("[HLE] XeSync(fence=0x%08X)", a[0]);
+        ps3LogFlush();
+        result = 0;
         break;
     default:
         result = 0;
