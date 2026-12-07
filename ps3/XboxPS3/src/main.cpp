@@ -794,12 +794,9 @@ static void draw_dashboard(uint32_t *fb, time_t now) {
         }
     }
 
-    char clockbuf[32];
-    struct tm tmv;
-    localtime_r(&now, &tmv);
-    snprintf(clockbuf, sizeof(clockbuf), "%02d/%02d/%04d  %02d:%02d",
-             tmv.tm_mday, tmv.tm_mon + 1, tmv.tm_year + 1900, tmv.tm_hour, tmv.tm_min);
-    txt(fb, COL_DIM, FB_W - 64 - text_width(clockbuf, 3), 140, 3, clockbuf);
+    /* Mostrar version del PKG en lugar de reloj */
+    const char *ver = PKG_BUILD_STAMP;
+    txt(fb, COL_DIM, FB_W - 64 - text_width(ver, 3), 140, 3, ver);
     txt(fb, COL_MUTED, FB_W - 64 - text_width("XBOXPS300 - FASE 0", 2), 174, 2,
         "XBOXPS300 - FASE 0");
 }
