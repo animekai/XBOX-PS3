@@ -1154,13 +1154,12 @@ int main(int argc, char **argv) {
                         } else if (press & (1u << 1)) {
                             if (g_ngames > 0) g_gamesel = (g_gamesel + 1) % g_ngames;
                             cooldown = 7;
-                        } else if (press & (1u << 6)) {
+                        } else if (press & (1u << 7)) { /* Square - Rescan */
                             scan_games();
                             toast("BIBLIOTECA REESCANEADA: %d TITULOS", g_ngames);
                             cooldown = 20;
-                        } else if (press & (1u << 4)) {
+                        } else if (press & (1u << 4)) { /* X - Launch */
                             if (g_ngames > 0) {
-                                /* Lanzar emulacion */
                                 toast("CARGANDO: %s", g_games[g_gamesel].name);
                                 if (emu_load_game(g_games[g_gamesel].path) == 0) {
                                     g_emulating = true;
@@ -1290,7 +1289,7 @@ int main(int argc, char **argv) {
                             draw_footer(fb, "X: ABRIR GAMES   L1/R1: PESTANA", beat, fpsText);
                             break;
                     case 1: draw_games(fb);
-                            draw_footer(fb, "X: ABRIR   TRIANGULO: REESCANEAR   L1/R1: PESTANA", beat, fpsText);
+                            draw_footer(fb, "X: ABRIR   TRIANGULO: INFO   CUADRADO: REESCANEAR   L1/R1: PESTANA", beat, fpsText);
                             break;
                     case 2: draw_memory(fb);
                             draw_footer(fb, "L1/R1: PESTANA   X: VOLVER AL DASHBOARD", beat, fpsText);
