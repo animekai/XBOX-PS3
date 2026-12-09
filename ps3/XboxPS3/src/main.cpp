@@ -29,6 +29,7 @@
 #include "ps3_log.h"
 #include "xbox_core.h"
 #include "xbe_ps3.h"
+#include "game_info.h"
 
 #ifndef PKG_BUILD_STAMP
 #define PKG_BUILD_STAMP "v0.1 (dev)"
@@ -180,6 +181,7 @@ struct Game {
     char path[384];
     char kind[8];
     unsigned long long size;
+    bool is_xiso;
 };
 
 static Game g_games[128];
@@ -193,9 +195,6 @@ static bool g_vsync = true;
 static char g_toast[160] = {0};
 static time_t g_toast_until = 0;
 
-/* ============================================================
- * EMULACION - Fase 1
- * ============================================================ */
 static xbox_core_t *g_core = NULL;
 static bool g_emulating = false;
 static bool g_fake_boot = false;     /* Modo fake boot: simula éxito sin ejecutar CPU real */
@@ -606,6 +605,7 @@ static void add_game(const char *name, const char *path, const char *kind,
     snprintf(g->path, sizeof(g->path), "%s", path);
     snprintf(g->kind, sizeof(g->kind), "%s", kind);
     g->size = size;
+    g->is_xiso = (strcmp(kind, "XISO") == 0);
 }
 
 static void scan_dir(const char *dir, int depth) {
@@ -883,6 +883,72 @@ static void draw_detail(uint32_t *fb) {
     txt(fb, COL_LIME, x + 32, y + 370, 2, "O: VOLVER     L1/R1: PESTANA");
 }
 
+/* ============================================================
+ * GAME INFO SCREEN - Shows detailed game information
+ * ============================================================ */
+static void draw_game_info(uint32_t *fb) {
+    const int x = 64, y = 130, w = FB_W - 128, h = 494;
+    panel(fb, x, y, w, h, COL_PANEL, COL_BORDER);
+    rect(fb, x + 2, y + 2, w - 4, 5, COL_LIME);
+
+    if (g_ngames == 0) {
+        txt(fb, COL_TEXT, x + 32, y + 32, 3, "SIN JUEGO SELECCIONADO");
+        return;
+    }
+
+    const Game *g = &g_games[g_gamesel];
+    char sz[32];
+    fmt_size(g->size, sz, sizeof(sz));
+
+    /* Game title */
+    txt(fb, COL_TEXT, x + 32, y + 40, 4, g->name);
+    txtf(fb, COL_LIME, x + 32, y + 96, 2, "%s", g->kind);
+    txtf(fb, COL_DIM, x + 32, y + 136, 2, "TAMANO: %s", g->size ? sz : "CARPETA XBE");
+    txt(fb, COL_DIM, x + 32, y + 168, 1, "RUTA:");
+    txt(fb, COL_MUTED, x + 32, y + 190, 1, g->path);
+
+    rect(fb, x + 32, y + 230, w - 64, 2, COL_BORDER);
+
+    /* Game info panel */
+    int info_x = x + 32, info_y = y + 260;
+    txt(fb, COL_GOLD, info_x, info_y, 2, "INFORMACION DEL JUEGO");
+    info_y += 40;
+
+    /* Try to load XBE info for more details */
+    char title[128] = {0}, developer[128] = {0}, publisher[128] = {0};
+    char genre[64] = {0}, release_year[8] = {0};
+    
+    /* Try to load XBE info */
+    game_info_t info = {0};
+    if (game_info_load(g->path, &info) == 0) {
+        if (info.title[0]) strncpy(title, info.title, sizeof(title)-1);
+        if (info.developer[0]) strncpy(developer, info.developer, sizeof(developer)-1);
+        if (info.publisher[0]) strncpy(publisher, info.publisher, sizeof(publisher)-1);
+        if (info.genre[0]) strncpy(genre, info.genre, sizeof(genre)-1);
+        if (info.release_year[0]) strncpy(release_year, info.release_year, sizeof(release_year)-1);
+    }
+
+    if (title[0]) txtf(fb, COL_TEXT, info_x, info_y, 2, "Titulo: %s", title); info_y += 32;
+    if (developer[0]) txtf(fb, COL_TEXT, info_x, info_y, 2, "Desarrollador: %s", developer); info_y += 28;
+    if (publisher[0]) txtf(fb, COL_TEXT, info_x, info_y, 2, "Publicador: %s", publisher); info_y += 28;
+    if (genre[0]) txtf(fb, COL_TEXT, info_x, info_y, 2, "Genero: %s", genre); info_y += 28;
+    if (release_year[0]) txtf(fb, COL_TEXT, info_x, info_y, 2, "Lanzamiento: %s", release_year); info_y += 28;
+
+    txtf(fb, COL_DIM, info_x, info_y, 2, "Tamanio: %s", sz); info_y += 28;
+    txtf(fb, COL_DIM, info_x, info_y, 2, "Formato: %s", g->is_xiso ? "XISO" : "XBE"); info_y += 28;
+
+    rect(fb, x + 32, info_y + 10, w - 64, 2, COL_BORDER);
+
+    txt(fb, COL_GOLD, x + 32, info_y + 30, 2, "ESTADO DEL NUCLEO");
+    txt(fb, COL_TEXT, x + 32, info_y + 60, 1, "FASE 1: INTERPRETE X86 + GPU SOFTWARE");
+    txt(fb, COL_MUTED, x + 32, info_y + 84, 1, "LA SIGUIENTE FASE ANADE GPU NV2A HLE Y JIT.");
+
+    txt(fb, COL_LIME, x + 32, y + h - 50, 2, "X: JUGAR    TRIANGULO: VOLVER     START: CANCELAR");
+}
+
+/* ============================================================
+ * GAMES LIST - Listado de juegos
+ * ============================================================ */
 static void draw_memory(uint32_t *fb) {
     txt(fb, COL_TEXT, 64, 122, 5, "MEMORY");
     txt(fb, COL_DIM, 64, 168, 2, "MEMORIA UNIFICADA XBOX Y ALMACENAMIENTO PS3");
@@ -1109,6 +1175,11 @@ int main(int argc, char **argv) {
                                 toast("NO HAY JUEGOS PARA ABRIR");
                             }
                             cooldown = 14;
+                        } else if (press & (1u << 6)) { /* Triangle - Show game info */
+                            if (g_ngames > 0) {
+                                g_game_ui_state = GAME_INFO_SCREEN;
+                                cooldown = 12;
+                            }
                         }
                     } else if (g_tab == 3) {
                         if (press & (1u << 2)) {
@@ -1160,18 +1231,30 @@ int main(int argc, char **argv) {
                         emu_shutdown();
                         cooldown = 12;
                     }
-                } else {
-                    /* Ficha de juego: solo navegacion, sin lanzar nada */
-                    if (press & (1u << 5)) {
-                        g_detail = false;
+                } else if (g_game_ui_state == GAME_INFO_SCREEN) {
+                    /* Game info screen: Triangle to go back */
+                    if (press & (1u << 6)) { /* Triangle */
+                        g_game_ui_state = GAME_LIST;
                         cooldown = 12;
-                    } else if (press & (1u << 4)) {
-                        toast("INTERFAZ SIN FUNCIONES EN FASE 0");
-                        cooldown = 16;
+                    } else if (press & (1u << 4)) { /* X to launch from info screen */
+                        if (g_ngames > 0) {
+                            toast("CARGANDO: %s", g_games[g_gamesel].name);
+                            if (emu_load_game(g_games[g_gamesel].path) == 0) {
+                                g_emulating = true;
+                                g_detail = false;
+                                g_emu_frames = 0;
+                                g_emu_start_us = now_us();
+                                ps3Log("[EMU] Iniciando emulacion: %s", g_games[g_gamesel].name);
+                            } else {
+                                toast("ERROR CARGANDO XBE");
+                            }
+                        }
+                    } else if (press & (1u << 5)) { /* Circle */
+                        g_game_ui_state = GAME_LIST;
+                        cooldown = 12;
                     }
                 }
-            }
-        }
+            }  // if (g_pinfo.status[0] && ioPadGetData...)
 
         bool beat = (now_us() / 500000ULL) & 1u;
         uint32_t *fb = buf[curBuf];
@@ -1195,7 +1278,10 @@ int main(int argc, char **argv) {
             draw_background(fb);
             draw_header(fb);
 
-            if (g_detail) {
+            if (g_game_ui_state == GAME_INFO_SCREEN) {
+                draw_game_info(fb);
+                draw_footer(fb, "X: JUGAR    TRIANGULO: VOLVER     START: CANCELAR", beat, fpsText);
+            } else if (g_detail) {
                 draw_detail(fb);
                 draw_footer(fb, "O: VOLVER   L1/R1: PESTANA   SOLO INTERFAZ (FASE 0)", beat, fpsText);
             } else {
@@ -1221,6 +1307,7 @@ int main(int argc, char **argv) {
                 }
             }
         }
+        }  // if (g_emulating)
 
         uint64_t t = now_us();
         fpsFrames++;
@@ -1241,7 +1328,7 @@ int main(int argc, char **argv) {
         }
         gcmResetFlipStatus();
         curBuf ^= 1;
-    }
+    }  // while (run)
 
     if (g_emulating) emu_shutdown();
     ps3HeartbeatStop();

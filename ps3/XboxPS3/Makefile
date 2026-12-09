@@ -24,6 +24,7 @@ SRCS_C    := $(CORE_DIR)/vm_ps3.c \
              $(CORE_DIR)/cpu_interp.c \
              $(CORE_DIR)/xbe_ps3.c \
              $(CORE_DIR)/xbox_core.c \
+             $(CORE_DIR)/game_info.c \
              $(CORE_DIR)/kernel_ps3/kernel_ps3.c \
              $(CORE_DIR)/kernel_ps3/export_resolver.c \
              $(CORE_DIR)/kernel_ps3/xboxkrnl_ordinals.c \

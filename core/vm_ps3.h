@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "ps3_log.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -100,6 +101,9 @@ void vm_unmap_section(uint32_t guest_va, size_t size);
 /* MMIO write handler: returns 1 if handled (don't write to RAM), 0 if not in MMIO range */
 int nv2a_mmio_write32(uint32_t guest_va, uint32_t val);
 
+/* NV2A MMIO write hook for specific registers (e.g., PFIFO_CACHE1_DMA_PUT kick) */
+int nv2a_mmio_write32_hook(uint32_t guest_va, uint32_t val);
+
 /* NV2A flip signal (defined in frontend) */
 extern volatile int g_nv2a_flip_pending;
 extern volatile uint32_t g_nv2a_flip_addr;
@@ -146,11 +150,23 @@ static inline uint32_t vm_read32(uint32_t guest_va) {
 
 /* Escritura 8/16/32 bits a VA huésped (host BE -> LE) */
 static inline void vm_write8(uint32_t guest_va, uint8_t val) {
+    if (guest_va >= NV2A_BASE && guest_va < NV2A_BASE + NV2A_SIZE) {
+        ps3Log("[VM-WRITE8] NV2A write: 0x%08X = 0x%02X", guest_va, val);
+        ps3LogFlush();
+        nv2a_mmio_write32_hook(guest_va, val);
+        return;
+    }
     uint8_t *p = (uint8_t *)vm_translate(guest_va);
     if (p) *p = val;
 }
 
 static inline void vm_write16(uint32_t guest_va, uint16_t val) {
+    if (guest_va >= NV2A_BASE && guest_va < NV2A_BASE + NV2A_SIZE) {
+        ps3Log("[VM-WRITE16] NV2A write: 0x%08X = 0x%04X", guest_va, val);
+        ps3LogFlush();
+        nv2a_mmio_write32_hook(guest_va, val);
+        return;
+    }
     uint8_t *p = (uint8_t *)vm_translate(guest_va);
     if (p) {
         p[0] = val & 0xFF;
@@ -159,7 +175,12 @@ static inline void vm_write16(uint32_t guest_va, uint16_t val) {
 }
 
 static inline void vm_write32(uint32_t guest_va, uint32_t val) {
-    if (nv2a_mmio_write32(guest_va, val)) return;
+    if (guest_va >= NV2A_BASE && guest_va < NV2A_BASE + NV2A_SIZE) {
+        ps3Log("[VM-WRITE32] NV2A write: 0x%08X = 0x%08X", guest_va, val);
+        ps3LogFlush();
+        nv2a_mmio_write32(guest_va, val);
+        return;
+    }
     uint8_t *p = (uint8_t *)vm_translate(guest_va);
     if (p) {
         p[0] = val & 0xFF;
@@ -190,3 +211,15 @@ void vm_get_info(vm_info_t *out);
 #endif
 
 #endif /* XBOX_VM_PS3_H */
+/* NV2A Declarations */
+#define NV2A_BASE           0xFD000000u
+#define NV2A_SIZE           0x01000000u
+#define NV2A_PB_SIZE        0x100000
+#define NV2A_PB_MASK        0xFFFFF
+
+int nv2a_mmio_write32(uint32_t guest_va, uint32_t val);
+uint32_t nv2a_mmio_read32(uint32_t guest_va);
+void nv2a_decode_pushbuffer(void);
+void nv2a_init(void);
+void nv2a_shutdown(void);
+

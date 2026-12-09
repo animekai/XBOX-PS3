@@ -371,6 +371,40 @@ int nv2a_mmio_write32(uint32_t guest_va, uint32_t val)
     return 1; /* Handled - don't write to RAM */
 }
 
+/* NV2A MMIO write hook for specific registers that need immediate action */
+int nv2a_mmio_write32_hook(uint32_t guest_va, uint32_t val)
+{
+    if (guest_va < NV2A_BASE || guest_va >= NV2A_BASE + NV2A_SIZE) {
+        return 0; /* Not in NV2A range */
+    }
+
+    uint32_t off = guest_va - NV2A_BASE;
+
+    /* PFIFO_CACHE1_DMA_PUT (0x003240) - kicks pushbuffer decode */
+    if (off == NV_PFIFO_CACHE1_DMA_PUT) {
+        g_pfifo_put = val;
+        ps3Log("[NV2A] PFIFO_CACHE1_DMA_PUT = 0x%08X (kick pushbuffer, GET=0x%08X)", val, g_pfifo_get);
+        ps3LogFlush();
+        nv2a_decode_pushbuffer();
+        return 1;
+    }
+
+    /* NV_USER_DMA_PUT (channel 0) also kicks pushbuffer */
+    if (off == NV_USER_DMA_PUT) {
+        g_pfifo_put = val;
+        ps3Log("[NV2A] NV_USER_DMA_PUT (ch0) = 0x%08X (kick pushbuffer, GET=0x%08X)", val, g_pfifo_get);
+        ps3LogFlush();
+        nv2a_decode_pushbuffer();
+        return 1;
+    }
+
+    /* Other registers just log for debugging */
+    ps3Log("[NV2A] MMIO hook write: 0x%08X = 0x%08X", guest_va, val);
+    ps3LogFlush();
+
+    return 0; /* Not handled by hook, let nv2a_mmio_write32 handle it */
+}
+
 void vm_memcpy_to_guest(uint32_t guest_va, const void *host_src, size_t size)
 {
     if (!g_vm_base) return;

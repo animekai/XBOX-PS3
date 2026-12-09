@@ -325,6 +325,24 @@ static int xdvdfs_extract_default_xbe(const char *path, uint8_t **out_buf, size_
     return 0;
 }
 
+/* Wrapper to extract default.xbe to a file */
+int xdvdfs_extract_default_xbe_to_file(const char *xiso_path, const char *output_path) {
+    uint8_t *buf = NULL;
+    size_t size = 0;
+    int ret = xdvdfs_extract_default_xbe(xiso_path, &buf, &size);
+    if (ret != 0) return ret;
+    
+    FILE *f = fopen(output_path, "wb");
+    if (!f) {
+        free(buf);
+        return -1;
+    }
+    fwrite(buf, 1, size, f);
+    fclose(f);
+    free(buf);
+    return 0;
+}
+
 /* ============================================================
  * Carga XBE desde archivo (XBE directo, XDVDFS, ISO, carpeta)
  * ============================================================ */
@@ -880,61 +898,12 @@ int xbe_load_from_buffer(xbe_context_t *ctx, const uint8_t *buf, size_t size)
     }
     ps3Log("[XBE] map_sections_to_vm OK");
 
-    /* Patch global heap object vtable (at 0x215500 in XBE image).
-     * The original vtable at 0x1A1560 only has ~5 entries, but code at 0x4C154
-     * calls [vtable+0x28] (10th entry). Create a patched vtable in HLE heap area
-     * and update the global object's vtable pointer. */
-    {
-        uint32_t heap_obj_va = 0x00215500;
-        uint32_t src_vt = 0x001A1560;
-        uint32_t dst_vt = 0x02400000;  /* in HLE_HEAP_BASE area */
-        uint8_t *obj_ptr = vm_translate(heap_obj_va);
-        uint8_t *src_ptr = vm_translate(src_vt);
-        uint8_t *dst_ptr = vm_translate(dst_vt);
-        if (obj_ptr && src_ptr && dst_ptr) {
-            for (int i = 0; i < 16; i++) {
-                vm_write32(dst_vt + i * 4, vm_read32(src_vt + i * 4));
-            }
-            vm_write32(dst_vt + 0x28, 0x000606A7);  /* safe stub: ret at 0x606A7 */
-            vm_write32(heap_obj_va, dst_vt);
-            ps3Log("[XBE] Global heap vtable patched: obj=%08X -> vt=%08X [10th]=%08X",
-                   heap_obj_va, dst_vt, vm_read32(dst_vt + 0x28));
-        } else {
-            ps3Log("[XBE] WARNING: could not patch heap vtable (obj=%p src=%p dst=%p)",
-                   obj_ptr, src_ptr, dst_ptr);
-        }
-    }
-
-    /* Also patch CRT startup instruction at 0xAC38D that writes vtable to heap object.
-     * Original: C7 05 00 55 21 00 60 15 1A 00  (mov dword ptr [0x215500], 0x1A1560)
-     * Change immediate to our patched vtable at 0x02400000.
-     * Use byte-level reads to avoid endianness confusion. */
-    {
-        uint32_t patch_addr = 0x000AC38D;
-        /* Check bytes: C7 05 00 55 21 00 60 15 1A 00 */
-        if (vm_read8(patch_addr + 0) == 0xC7 &&
-            vm_read8(patch_addr + 1) == 0x05 &&
-            vm_read8(patch_addr + 2) == 0x00 &&
-            vm_read8(patch_addr + 3) == 0x55 &&
-            vm_read8(patch_addr + 4) == 0x21 &&
-            vm_read8(patch_addr + 5) == 0x00 &&
-            vm_read8(patch_addr + 6) == 0x60 &&
-            vm_read8(patch_addr + 7) == 0x15 &&
-            vm_read8(patch_addr + 8) == 0x1A &&
-            vm_read8(patch_addr + 9) == 0x00) {
-            /* Write new immediate 0x02400000 as little-endian: 00 00 40 02 */
-            vm_write8(patch_addr + 6, 0x00);
-            vm_write8(patch_addr + 7, 0x00);
-            vm_write8(patch_addr + 8, 0x40);
-            vm_write8(patch_addr + 9, 0x02);
-            ps3Log("[XBE] Patched CRT init at 0xAC38D to write vtable=0x02400000");
-        } else {
-            ps3Log("[XBE] WARNING: CRT patch at 0xAC38D not as expected (%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X)",
-                   vm_read8(patch_addr + 0), vm_read8(patch_addr + 1), vm_read8(patch_addr + 2), vm_read8(patch_addr + 3),
-                   vm_read8(patch_addr + 4), vm_read8(patch_addr + 5), vm_read8(patch_addr + 6), vm_read8(patch_addr + 7),
-                   vm_read8(patch_addr + 8), vm_read8(patch_addr + 9));
-        }
-    }
+    /* NOTA: NO parchear la vtable del objeto global 0x215500 ni la
+     * instruccion CRT de 0xAC38D. Ese parche escribia una vtable copiada
+     * sin el CompleteObjectLocator RTTI de [vt-4]; cualquier dynamic_cast
+     * sobre el objeto acababa recorriendo un arbol de clases corrupto
+     * (millones de iteraciones => juego colgado). El cast de Tetris a
+     * IRadMemoryHeap debe devolver NULL y el juego ya lo maneja. */
 
     resolve_imports(&ctx->header);
     ps3Log("[XBE] resolve_imports OK");

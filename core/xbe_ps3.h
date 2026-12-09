@@ -230,12 +230,8 @@ void xbox_core_resume(xbox_core_t *core);
 /* Obtiene estadísticas de CPU */
 void xbox_core_get_cpu_stats(xbox_core_t *core, void *out_stats);
 
-/* Pausa/reanuda */
-void xbox_core_pause(xbox_core_t *core);
-void xbox_core_resume(xbox_core_t *core);
-
-/* Obtiene estadísticas de CPU */
-void xbox_core_get_cpu_stats(xbox_core_t *core, void *out_stats);
+/* XDVDFS helper */
+int xdvdfs_extract_default_xbe_to_file(const char *xiso_path, const char *output_path);
 
 #ifdef __cplusplus
 }
