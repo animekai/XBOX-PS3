@@ -14,6 +14,9 @@
 #include <malloc.h>
 #include <stdbool.h>
 
+/* External time function from main.cpp */
+extern uint64_t now_us(void);
+
 /* Bloque principal de 64 MB */
 static void *g_vm_base = NULL;
 static size_t g_vm_size = 0;
@@ -47,6 +50,80 @@ int vm_init(void)
     g_section_count = 0;
     memset(g_sections, 0, sizeof(g_sections));
 
+    /* Map pushbuffer area (0xF3000000-0xF4000000) - 16MB for D3D8 pushbuffer */
+    /* This is outside the 64MB main RAM, so we need separate allocation */
+    /* Actually Halo's pushbuffer seems to be at 0xF3DFFxxx - allocate a page there */
+    
+    return 0;
+}
+
+/* Pushbuffer mapping */
+static int g_pushbuf_mapped = 0;
+void *g_pushbuf_base = NULL;
+
+/* Aggressive frame trigger state */
+static int g_pushbuf_write_count = 0;
+static uint64_t g_last_frame_trigger_us = 0;
+
+int ensure_pushbuf_mapped(void)
+{
+    if (g_pushbuf_mapped) return 0;
+    
+    /* Allocate 16MB for pushbuffer at 0xF3000000 */
+    g_pushbuf_base = memalign(64 * 1024, 16 * 1024 * 1024);
+    if (!g_pushbuf_base) return -1;
+    memset(g_pushbuf_base, 0, 16 * 1024 * 1024);
+    g_pushbuf_mapped = 1;
+    ps3Log("[VM] Mapped pushbuffer at 0xF3000000 (16MB)");
+    ps3LogFlush();
+    return 0;
+}
+
+/* Aggressive frame trigger - call from cpu_run or main loop */
+void nv2a_aggressive_frame_trigger(void)
+{
+    uint64_t now = 0;
+    extern uint64_t now_us(void);
+    now = now_us();
+    
+    /* Trigger at ~30 FPS (33333 us per frame) */
+    if (now - g_last_frame_trigger_us >= 33333) {
+        g_last_frame_trigger_us = now;
+        
+        extern volatile int g_nv2a_flip_pending;
+        extern volatile uint32_t g_nv2a_flip_addr;
+        extern uint32_t g_pcrct_start;
+        g_nv2a_flip_pending = 1;
+        g_nv2a_flip_addr = g_pcrct_start;
+        
+        ps3Log("[NV2A] TIME-BASED KICK: triggering frame at %llu us", (unsigned long long)now);
+        ps3LogFlush();
+    }
+}
+
+/* Also call on pushbuf writes */
+void nv2a_on_pushbuf_write(void)
+{
+    g_pushbuf_write_count++;
+    if (g_pushbuf_write_count >= 4096) {
+        g_pushbuf_write_count = 0;
+        
+        extern volatile int g_nv2a_flip_pending;
+        extern volatile uint32_t g_nv2a_flip_addr;
+        extern uint32_t g_pcrct_start;
+        g_nv2a_flip_pending = 1;
+        g_nv2a_flip_addr = g_pcrct_start;
+        
+        ps3Log("[NV2A] AGGRESSIVE KICK: %d pushbuf writes, triggering frame", 4096);
+        ps3LogFlush();
+    }
+}
+
+/* Map additional high memory regions (like pushbuffer at 0xF3000000) */
+int vm_map_high_region(uint32_t guest_va, size_t size)
+{
+    /* For now, we just log - the vm_writeXX hooks catch these writes */
+    ps3Log("[VM] High region requested: 0x%08X size=0x%X", guest_va, (uint32_t)size);
     return 0;
 }
 
@@ -130,7 +207,7 @@ static uint32_t g_clear_color = 0xFF000000;
 static uint32_t g_clear_zstencil = 0x00FFFFFF;
 static uint32_t g_pfifo_put = 0;
 static uint32_t g_pfifo_get = 0;
-static uint32_t g_pfifo_instance = 0;
+uint32_t g_pfifo_instance = 0;
 static uint32_t g_pgraph_surface = 0;
 uint32_t g_pcrct_start = 0;  /* Exported for XePresent/XeFlip HLE */
 static uint32_t g_pgraph_fifo = 0;
@@ -280,10 +357,10 @@ int nv2a_mmio_write32(uint32_t guest_va, uint32_t val)
         return 0; /* Not in NV2A range */
     }
 
-    ps3Log("[NV2A] MMIO write: 0x%08X = 0x%08X", guest_va, val);
+    uint32_t off = guest_va - NV2A_BASE;
+    ps3Log("[NV2A] MMIO write: 0x%08X (off=0x%05X) = 0x%08X", guest_va, off, val);
     ps3LogFlush();
 
-    uint32_t off = guest_va - NV2A_BASE;
     g_nv2a_regs[off / 4] = val; /* Shadow for reads */
 
     switch (off) {

@@ -30,6 +30,7 @@
 #include "xbox_core.h"
 #include "xbe_ps3.h"
 #include "game_info.h"
+#include "vm_ps3.h"
 
 #ifndef PKG_BUILD_STAMP
 #define PKG_BUILD_STAMP "v0.1 (dev)"
@@ -285,6 +286,10 @@ static int emu_load_game(const char *path) {
 
 static void emu_run_frame(void) {
     if (!g_core || !g_emulating) return;
+    
+    /* Time-based aggressive frame trigger */
+    extern void nv2a_aggressive_frame_trigger(void);
+    nv2a_aggressive_frame_trigger();
     
     /* R3+L3 SIEMPRE sale al dashboard (garantizado) */
     if (g_pdata.BTN_L3 && g_pdata.BTN_R3) {
@@ -566,7 +571,7 @@ static void toast(const char *fmt, ...) {
     ps3Log("[UI] %s", g_toast);
 }
 
-static uint64_t now_us(void) {
+extern "C" uint64_t now_us(void) {
     u64 sec = 0, nsec = 0;
     sysGetCurrentTime(&sec, &nsec);
     return (uint64_t)sec * 1000000ULL + (uint64_t)nsec / 1000ULL;

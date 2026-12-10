@@ -2136,6 +2136,153 @@ static uint32_t hle_stub_call(cpu_state_t *cpu)
         ps3LogFlush();
         result = 0;
         break;
+
+    /* Vd* Video/GPU functions (used by statically-linked D3D8) */
+    case 479:                /* VdCallGraphicsNotificationRoutines */
+        ps3Log("[HLE] VdCallGraphicsNotificationRoutines");
+        ps3LogFlush();
+        /* Process pending GPU notifications - could trigger pushbuffer */
+        extern void nv2a_decode_pushbuffer(void);
+        nv2a_decode_pushbuffer();
+        result = 0;
+        break;
+    case 488: {              /* VdSetSystemCommandBuffer(buf, size) */
+        uint32_t buf = a[0];
+        uint32_t sz = a[1];
+        ps3Log("[HLE] VdSetSystemCommandBuffer(buf=0x%08X sz=%u)", buf, sz);
+        ps3LogFlush();
+        extern uint32_t g_pfifo_instance;
+        g_pfifo_instance = buf >> 12; /* 4KB pages */
+        result = 0;
+        break;
+    }
+    case 493: {              /* VdGetSystemCommandBuffer(buf_out) */
+        ps3Log("[HLE] VdGetSystemCommandBuffer(out=0x%08X)", a[0]);
+        ps3LogFlush();
+        extern uint32_t g_pfifo_instance;
+        if (a[0]) vm_write32(a[0], g_pfifo_instance << 12);
+        result = 0;
+        break;
+    }
+    case 496:                /* VdInitializeEngines */
+        ps3Log("[HLE] VdInitializeEngines");
+        ps3LogFlush();
+        result = 0;
+        break;
+    case 497:                /* VdInitializeRingBuffer */
+        ps3Log("[HLE] VdInitializeRingBuffer");
+        ps3LogFlush();
+        result = 0;
+        break;
+    case 498:                /* VdInitializeScaler */
+        ps3Log("[HLE] VdInitializeScaler");
+        ps3LogFlush();
+        result = 0;
+        break;
+    case 501:                /* VdPersistDisplay */
+        ps3Log("[HLE] VdPersistDisplay");
+        ps3LogFlush();
+        result = 0;
+        break;
+    case 502:                /* VdQuerySystemCommandBuffer */
+        ps3Log("[HLE] VdQuerySystemCommandBuffer");
+        ps3LogFlush();
+        result = 0;
+        break;
+    case 503:                /* VdQueryVideoFlags */
+        ps3Log("[HLE] VdQueryVideoFlags");
+        ps3LogFlush();
+        if (a[0]) vm_write32(a[0], 0);
+        result = 0;
+        break;
+    case 504:                /* VdQueryVideoMode */
+        ps3Log("[HLE] VdQueryVideoMode");
+        ps3LogFlush();
+        extern uint32_t g_av_mode;
+        if (a[0]) vm_write32(a[0], g_av_mode);
+        result = 0;
+        break;
+    case 505:                /* VdReadDVERegisterUlong(reg, val_out) */
+        ps3Log("[HLE] VdReadDVERegisterUlong(reg=0x%08X out=0x%08X)", a[0], a[1]);
+        ps3LogFlush();
+        if (a[1]) vm_write32(a[1], 0);
+        result = 0;
+        break;
+    case 507:                /* VdRegisterGraphicsNotification */
+        ps3Log("[HLE] VdRegisterGraphicsNotification");
+        ps3LogFlush();
+        result = 0;
+        break;
+    case 509:                /* VdSendClosedCaptionData */
+        ps3Log("[HLE] VdSendClosedCaptionData");
+        ps3LogFlush();
+        result = 0;
+        break;
+    case 510:                /* VdSetCGMSOption */
+        ps3Log("[HLE] VdSetCGMSOption");
+        ps3LogFlush();
+        result = 0;
+        break;
+    case 511:                /* VdSetColorProfileAdjustment */
+        ps3Log("[HLE] VdSetColorProfileAdjustment");
+        ps3LogFlush();
+        result = 0;
+        break;
+    case 512:                /* VdSetCscMatricesOverride */
+        ps3Log("[HLE] VdSetCscMatricesOverride");
+        ps3LogFlush();
+        result = 0;
+        break;
+    case 513: {              /* VdSetDisplayMode(mode) */
+        uint32_t mode = a[0];
+        ps3Log("[HLE] VdSetDisplayMode(0x%08X)", mode);
+        ps3LogFlush();
+        extern uint32_t g_av_mode;
+        g_av_mode = mode;
+        result = 0;
+        break;
+    }
+    case 514:                /* VdSetDisplayModeOverride */
+        ps3Log("[HLE] VdSetDisplayModeOverride");
+        ps3LogFlush();
+        result = 0;
+        break;
+    case 515:                /* VdSetGraphicsInterruptCallback */
+        ps3Log("[HLE] VdSetGraphicsInterruptCallback");
+        ps3LogFlush();
+        result = 0;
+        break;
+    case 516:                /* VdSetHDCPOption */
+        ps3Log("[HLE] VdSetHDCPOption");
+        ps3LogFlush();
+        result = 0;
+        break;
+    case 517:                /* VdSetMacrovisionOption */
+        ps3Log("[HLE] VdSetMacrovisionOption");
+        ps3LogFlush();
+        result = 0;
+        break;
+    case 522:                /* VdSetWSSData / VdShutdownEngines */
+        ps3Log("[HLE] VdSetWSSData/VdShutdownEngines");
+        ps3LogFlush();
+        result = 0;
+        break;
+    case 523:                /* VdSetWSSOption / VdTurnDisplayOff */
+        ps3Log("[HLE] VdSetWSSOption/VdTurnDisplayOff");
+        ps3LogFlush();
+        result = 0;
+        break;
+    case 524:                /* VdTurnDisplayOn */
+        ps3Log("[HLE] VdTurnDisplayOn");
+        ps3LogFlush();
+        result = 0;
+        break;
+    case 526:                /* VdWriteDVERegisterUlong(reg, val) */
+        ps3Log("[HLE] VdWriteDVERegisterUlong(reg=0x%08X val=0x%08X)", a[0], a[1]);
+        ps3LogFlush();
+        result = 0;
+        break;
+
     default:
         result = 0;
         break;

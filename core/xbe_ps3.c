@@ -789,6 +789,8 @@ static void patch_kernel_thunks(xbe_header_t *hdr)
             target = HLE_STUB_BASE + (uint32_t)i * HLE_STUB_STRIDE;
             vm_write32(target, 0xF1u);
             vm_write32(slot, target);
+            ps3Log("[HLE] code export %s(ord 0x%X) -> stub 0x%08X",
+                   e ? e->name : "UNKNOWN", ord, target);
         }
         g_hle_count = i + 1;
     }

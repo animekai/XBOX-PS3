@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <malloc.h>
 #include "ps3_log.h"
 
 #ifdef __cplusplus
@@ -120,6 +121,7 @@ extern void nv2a_decode_pushbuffer(void);
 
 /* PCRTC_START shadow (for flip) */
 extern uint32_t g_pcrct_start;
+extern uint32_t g_pfifo_instance;
 
 /* ============================================================
  * Helpers de acceso Little-Endian (Xbox es LE, PPU es BE)
@@ -150,6 +152,10 @@ static inline uint32_t vm_read32(uint32_t guest_va) {
 
 /* Escritura 8/16/32 bits a VA huésped (host BE -> LE) */
 static inline void vm_write8(uint32_t guest_va, uint8_t val) {
+    if (guest_va >= 0xF0000000 && guest_va < 0xFFFFFFFF) {
+        ps3Log("[VM-WRITE8-DEBUG] write: 0x%08X = 0x%02X", guest_va, val);
+        ps3LogFlush();
+    }
     if (guest_va >= NV2A_BASE && guest_va < NV2A_BASE + NV2A_SIZE) {
         ps3Log("[VM-WRITE8] NV2A write: 0x%08X = 0x%02X", guest_va, val);
         ps3LogFlush();
@@ -161,6 +167,10 @@ static inline void vm_write8(uint32_t guest_va, uint8_t val) {
 }
 
 static inline void vm_write16(uint32_t guest_va, uint16_t val) {
+    if (guest_va >= 0xF0000000 && guest_va < 0xFFFFFFFF) {
+        ps3Log("[VM-WRITE16-DEBUG] write: 0x%08X = 0x%04X", guest_va, val);
+        ps3LogFlush();
+    }
     if (guest_va >= NV2A_BASE && guest_va < NV2A_BASE + NV2A_SIZE) {
         ps3Log("[VM-WRITE16] NV2A write: 0x%08X = 0x%04X", guest_va, val);
         ps3LogFlush();
@@ -174,7 +184,46 @@ static inline void vm_write16(uint32_t guest_va, uint16_t val) {
     }
 }
 
+/* DEBUG: Log ALL vm_write32 calls to see if NV2A range is hit */
 static inline void vm_write32(uint32_t guest_va, uint32_t val) {
+    if (guest_va >= 0xF0000000 && guest_va < 0xFFFFFFFF) {
+        ps3Log("[VM-WRITE32-DEBUG] write: 0x%08X = 0x%08X", guest_va, val);
+        ps3LogFlush();
+    }
+    /* Check for pushbuffer RAM range (0xF3000000-0xF4000000) - Halo D3D8 pushbuffer */
+    if (guest_va >= 0xF3000000 && guest_va < 0xF4000000) {
+        ps3Log("[VM-WRITE32] PUSHBUF write: 0x%08X = 0x%08X", guest_va, val);
+        ps3LogFlush();
+        /* Auto-map and write to pushbuffer RAM */
+        extern int ensure_pushbuf_mapped(void);
+        extern void *g_pushbuf_base;
+        if (ensure_pushbuf_mapped() == 0 && g_pushbuf_base) {
+            uint32_t offset = guest_va - 0xF3000000;
+            uint32_t *p = (uint32_t *)((uint8_t *)g_pushbuf_base + offset);
+            *p = val;
+            
+            /* Check for FLIP_INCREMENT_WRITE method (0x0468) to trigger frame */
+            if (offset >= 4) {
+                uint32_t method = *(uint32_t *)((uint8_t *)g_pushbuf_base + offset - 4);
+                uint32_t m_offset = method & 0x1FFF;
+                if (m_offset == 0x0468) { /* NV20_FLIP_INCREMENT_WRITE */
+                    ps3Log("[NV2A] Auto-kick: FLIP_INCREMENT_WRITE detected at pushbuf 0x%08X", guest_va);
+                    ps3LogFlush();
+                    extern volatile int g_nv2a_flip_pending;
+                    extern volatile uint32_t g_nv2a_flip_addr;
+                    extern uint32_t g_pcrct_start;
+                    g_nv2a_flip_pending = 1;
+                    g_nv2a_flip_addr = g_pcrct_start;
+                    return;
+                }
+            }
+            
+            /* Call pushbuf write handler for aggressive trigger */
+            extern void nv2a_on_pushbuf_write(void);
+            nv2a_on_pushbuf_write();
+            return;
+        }
+    }
     if (guest_va >= NV2A_BASE && guest_va < NV2A_BASE + NV2A_SIZE) {
         ps3Log("[VM-WRITE32] NV2A write: 0x%08X = 0x%08X", guest_va, val);
         ps3LogFlush();
@@ -222,4 +271,15 @@ uint32_t nv2a_mmio_read32(uint32_t guest_va);
 void nv2a_decode_pushbuffer(void);
 void nv2a_init(void);
 void nv2a_shutdown(void);
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+void nv2a_aggressive_frame_trigger(void);
+void nv2a_on_pushbuf_write(void);
+
+#ifdef __cplusplus
+}
+#endif
 
