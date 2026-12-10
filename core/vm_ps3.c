@@ -326,10 +326,10 @@ void nv2a_on_flip(void)
         nv2a_decode_pushbuffer();
     }
     
-    /* TEST PATTERN: Draw every 5th flip to show rendering works (limit FPS impact) */
+    /* TEST PATTERN: Draw every 2nd flip to show rendering works (limit FPS impact ~50%) */
     static int s_flip_counter = 0;
     s_flip_counter++;
-    if (s_flip_counter >= 5) {
+    if (s_flip_counter >= 2) {
         s_flip_counter = 0;
         extern xbox_core_t *g_nv2a_core;
         extern void nv2a_draw_test_pattern(void);
