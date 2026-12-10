@@ -80,6 +80,46 @@ int ensure_pushbuf_mapped(void)
 }
 
 /* Aggressive frame trigger - call from cpu_run or main loop */
+/* Draw test pattern to framebuffer */
+void nv2a_draw_test_pattern(void)
+{
+    ps3Log("[NV2A] DRAW_TEST_PATTERN: called");
+    ps3LogFlush();
+    
+    extern xbox_core_t *g_nv2a_core;
+    
+    xbox_frame_t frame;
+    if (g_nv2a_core && xbox_core_get_framebuffer(g_nv2a_core, &frame) == 0 && frame.framebuffer) {
+        ps3Log("[NV2A] DRAW_TEST_PATTERN: frame valid w=%d h=%d pitch=%d fb=0x%08X", 
+               frame.width, frame.height, frame.pitch, (uint32_t)frame.framebuffer);
+        ps3LogFlush();
+        uint32_t w = frame.width, h = frame.height, pitch = frame.pitch / 4;
+        uint32_t *fb = frame.framebuffer;
+        
+        /* Draw test pattern: gradient + grid */
+        static int s_frame_counter = 0;
+        s_frame_counter++;
+        
+        for (uint32_t y = 0; y < h; y++) {
+            uint32_t *row = fb + y * pitch;
+            for (uint32_t x = 0; x < w; x++) {
+                /* Animated gradient */
+                uint32_t r = (x + s_frame_counter) & 0xFF;
+                uint32_t g = (y + s_frame_counter) & 0xFF;
+                uint32_t b = ((x + y) ^ s_frame_counter) & 0xFF;
+                
+                /* Grid lines every 64 pixels */
+                if ((x % 64 == 0) || (y % 64 == 0)) {
+                    row[x] = 0xFFFFFFFF;
+                } else {
+                    row[x] = (r << 16) | (g << 8) | b;
+                }
+            }
+        }
+    }
+}
+
+/* Aggressive frame trigger - call from cpu_run or main loop */
 void nv2a_aggressive_frame_trigger(void)
 {
     uint64_t now = 0;
@@ -145,7 +185,14 @@ void *vm_get_base_ptr(void)
 void *vm_translate(uint32_t guest_va)
 {
     if (!g_vm_base) return NULL;
-    if (guest_va >= XBOX_RAM_SIZE) return NULL;
+    if (guest_va >= XBOX_RAM_SIZE) {
+        /* Check pushbuffer high range */
+        if (guest_va >= 0xF3000000 && guest_va < 0xF4000000 && g_pushbuf_base) {
+            uint32_t offset = guest_va - 0xF3000000;
+            return (uint8_t *)g_pushbuf_base + offset;
+        }
+        return NULL;
+    }
     return (uint8_t *)g_vm_base + guest_va;
 }
 
@@ -248,6 +295,41 @@ void nv2a_set_core(xbox_core_t *core)
 #define KELVIN_CLEAR_SURFACE          0x0250
 #define KELVIN_BEGIN_END              0x0300
 #define KELVIN_DRAW_ARRAYS            0x0304
+
+/* NV2A flip handler - called when frame flips, decodes pushbuffer */
+void nv2a_on_flip(void)
+{
+    extern volatile int g_nv2a_flip_pending;
+    extern volatile uint32_t g_nv2a_flip_addr;
+    
+    if (g_nv2a_flip_pending) {
+        g_nv2a_flip_pending = 0;
+        
+        /* Decode pushbuffer on flip */
+        ps3Log("[NV2A] FLIP: decoding pushbuffer at GET=0x%08X PUT=0x%08X", g_pfifo_get, g_pfifo_put);
+        ps3LogFlush();
+        
+        nv2a_decode_pushbuffer();
+        
+        /* Update display address */
+        g_nv2a_flip_addr = g_pcrct_start;
+        
+        ps3Log("[NV2A] FLIP done: cleared %dx%d @ 0x%08X with 0x%08X", 640, 480, g_nv2a_flip_addr, g_nv2a_clear_color);
+        ps3LogFlush();
+    }
+    
+    /* ALWAYS try to decode pushbuffer if there's data */
+    if (g_pfifo_get != g_pfifo_put) {
+        ps3Log("[NV2A] AUTO-DECODE: GET=0x%08X PUT=0x%08X INSTANCE=0x%08X", g_pfifo_get, g_pfifo_put, g_pfifo_instance);
+        ps3LogFlush();
+        nv2a_decode_pushbuffer();
+    }
+    
+    /* TEST PATTERN: Draw something visible to prove rendering works */
+    extern xbox_core_t *g_nv2a_core;
+    extern void nv2a_draw_test_pattern(void);
+    nv2a_draw_test_pattern();
+}
 
 void nv2a_decode_pushbuffer(void)
 {
@@ -400,13 +482,6 @@ int nv2a_mmio_write32(uint32_t guest_va, uint32_t val)
 
     case NV_PFIFO_CACHE1_DMA_INSTANCE:
         g_pfifo_instance = val;
-        break;
-
-    case NV_PGRAPH_COLORCLEARVALUE:
-        g_clear_color = val;
-        g_nv2a_clear_color = val;
-        ps3Log("[NV2A] COLORCLEARVALUE = 0x%08X", val);
-        ps3LogFlush();
         break;
 
     case NV_PGRAPH_ZSTENCILCLEARVALUE:

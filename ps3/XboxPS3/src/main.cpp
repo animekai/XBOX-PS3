@@ -498,6 +498,10 @@ static void emu_run_frame(void) {
                g_frame.width, g_frame.height, g_nv2a_flip_addr, g_nv2a_clear_color);
         ps3LogFlush();
         g_nv2a_flip_pending = 0;
+        
+        /* Decode pushbuffer on flip */
+        extern void nv2a_on_flip(void);
+        nv2a_on_flip();
     }
 }
 

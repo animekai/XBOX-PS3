@@ -221,6 +221,27 @@ static inline void vm_write32(uint32_t guest_va, uint32_t val) {
             /* Call pushbuf write handler for aggressive trigger */
             extern void nv2a_on_pushbuf_write(void);
             nv2a_on_pushbuf_write();
+            
+            /* Heuristic: if we write to same address twice or pattern repeats, trigger decode */
+            static uint32_t s_last_write_addr = 0;
+            static int s_repeat_count = 0;
+            if (guest_va == s_last_write_addr) {
+                s_repeat_count++;
+                if (s_repeat_count >= 3) {
+                    extern volatile int g_nv2a_flip_pending;
+                    extern volatile uint32_t g_nv2a_flip_addr;
+                    extern uint32_t g_pcrct_start;
+                    g_nv2a_flip_pending = 1;
+                    g_nv2a_flip_addr = g_pcrct_start;
+                    ps3Log("[NV2A] HEURISTIC KICK: repeat write at 0x%08X", guest_va);
+                    ps3LogFlush();
+                    s_repeat_count = 0;
+                }
+            } else {
+                s_last_write_addr = guest_va;
+                s_repeat_count = 0;
+            }
+            
             return;
         }
     }
@@ -278,6 +299,7 @@ extern "C" {
 
 void nv2a_aggressive_frame_trigger(void);
 void nv2a_on_pushbuf_write(void);
+void nv2a_on_flip(void);
 
 #ifdef __cplusplus
 }
