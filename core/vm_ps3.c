@@ -14,6 +14,7 @@
 #include <malloc.h>
 #include <stdbool.h>
 
+
 /* External time function from main.cpp */
 extern uint64_t now_us(void);
 
@@ -318,29 +319,57 @@ void nv2a_on_flip(void)
         ps3LogFlush();
     }
     
-    /* ALWAYS try to decode pushbuffer if there's data */
-    if (g_pfifo_get != g_pfifo_put) {
+    /* Only try to decode pushbuffer if there's actual data AND instance is valid */
+    if (g_pfifo_get != g_pfifo_put && g_pfifo_instance > 0) {
         ps3Log("[NV2A] AUTO-DECODE: GET=0x%08X PUT=0x%08X INSTANCE=0x%08X", g_pfifo_get, g_pfifo_put, g_pfifo_instance);
         ps3LogFlush();
         nv2a_decode_pushbuffer();
     }
     
-    /* TEST PATTERN: Draw something visible to prove rendering works */
-    extern xbox_core_t *g_nv2a_core;
-    extern void nv2a_draw_test_pattern(void);
-    nv2a_draw_test_pattern();
+    /* TEST PATTERN: Draw every 5th flip to show rendering works (limit FPS impact) */
+    static int s_flip_counter = 0;
+    s_flip_counter++;
+    if (s_flip_counter >= 5) {
+        s_flip_counter = 0;
+        extern xbox_core_t *g_nv2a_core;
+        extern void nv2a_draw_test_pattern(void);
+        nv2a_draw_test_pattern();
+    }
 }
 
 void nv2a_decode_pushbuffer(void)
 {
-    if (g_pfifo_get == g_pfifo_put) return;
+    if (g_pfifo_get == g_pfifo_put) {
+        ps3Log("[NV2A] Decode: GET==PUT (0x%08X), nothing to do", g_pfifo_get);
+        ps3LogFlush();
+        return;
+    }
 
     /* Pushbuffer base from DMA_INSTANCE (4KB pages) */
-    uint32_t pb_base = g_pfifo_instance << 12;
+    /* If instance is 0, use default pushbuffer at 0xF3000000 */
+    uint32_t pb_base;
+    if (g_pfifo_instance == 0) {
+        pb_base = 0xF3000000;
+        ps3Log("[NV2A] DECODE: using default pushbuffer base 0xF3000000 (instance was 0)");
+    } else {
+        pb_base = g_pfifo_instance << 12;
+        ps3Log("[NV2A] DECODE: instance=0x%08X -> base=0x%08X", g_pfifo_instance, pb_base);
+    }
+    ps3LogFlush();
+
     uint32_t get = g_pfifo_get & 0xFFFFF; /* 20-bit offset within pushbuffer */
     uint32_t put = g_pfifo_put & 0xFFFFF;
 
-    ps3Log("[NV2A] Decode pushbuffer: base=0x%08X GET=0x%05X PUT=0x%05X", pb_base, get, put);
+    ps3Log("[NV2A] DECODE pushbuffer: base=0x%08X GET=0x%05X PUT=0x%05X INSTANCE=0x%08X", pb_base, get, put, g_pfifo_instance);
+    ps3LogFlush();
+
+    /* Dump first few words of pushbuffer */
+    for (int i = 0; i < 16 && (get + i * 4) < 0x100000; i++) {
+        uint32_t *cmd = (uint32_t *)vm_translate(pb_base + get + i * 4);
+        if (cmd) {
+            ps3Log("[NV2A]   PB[%05X] = 0x%08X", get + i * 4, *cmd);
+        }
+    }
     ps3LogFlush();
 
     while (get != put) {
