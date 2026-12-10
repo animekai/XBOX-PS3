@@ -1161,11 +1161,13 @@ int main(int argc, char **argv) {
                                     g_detail = false;
                                     g_emu_frames = 0;
                                     g_emu_start_us = now_us();
+                                    g_game_ui_state = GAME_LIST;
                                     ps3Log("[EMU] Iniciando emulacion: %s", g_games[g_gamesel].name);
                                 } else {
                                     toast("ERROR CARGANDO XBE");
                                 }
                             }
+                            cooldown = 14;
                         } else if (press & (1u << 5)) { /* Circle */
                             g_game_ui_state = GAME_LIST;
                             cooldown = 12;
