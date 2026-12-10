@@ -1147,7 +1147,30 @@ int main(int argc, char **argv) {
                     ps3Log("[UI] pestana=%s", TABS[g_tab]);
                     cooldown = 10;
                 } else if (!g_emulating && !g_detail) {
-                    if (g_tab == 1) {
+                    /* Handle GAME_INFO_SCREEN first - it overrides tab navigation */
+                    if (g_game_ui_state == GAME_INFO_SCREEN) {
+                        /* Game info screen: Triangle/Circle to go back, X to launch */
+                        if (press & (1u << 6)) { /* Triangle */
+                            g_game_ui_state = GAME_LIST;
+                            cooldown = 12;
+                        } else if (press & (1u << 4)) { /* X to launch from info screen */
+                            if (g_ngames > 0) {
+                                toast("CARGANDO: %s", g_games[g_gamesel].name);
+                                if (emu_load_game(g_games[g_gamesel].path) == 0) {
+                                    g_emulating = true;
+                                    g_detail = false;
+                                    g_emu_frames = 0;
+                                    g_emu_start_us = now_us();
+                                    ps3Log("[EMU] Iniciando emulacion: %s", g_games[g_gamesel].name);
+                                } else {
+                                    toast("ERROR CARGANDO XBE");
+                                }
+                            }
+                        } else if (press & (1u << 5)) { /* Circle */
+                            g_game_ui_state = GAME_LIST;
+                            cooldown = 12;
+                        }
+                    } else if (g_tab == 1) {
                         if (press & (1u << 0)) {
                             if (g_ngames > 0) g_gamesel = (g_gamesel + g_ngames - 1) % g_ngames;
                             cooldown = 7;
@@ -1228,28 +1251,6 @@ int main(int argc, char **argv) {
                     if (press & (1u << 5)) {  /* Circle */
                         ps3Log("[EMU] Saliendo de emulacion (Circle)");
                         emu_shutdown();
-                        cooldown = 12;
-                    }
-                } else if (g_game_ui_state == GAME_INFO_SCREEN) {
-                    /* Game info screen: Triangle to go back */
-                    if (press & (1u << 6)) { /* Triangle */
-                        g_game_ui_state = GAME_LIST;
-                        cooldown = 12;
-                    } else if (press & (1u << 4)) { /* X to launch from info screen */
-                        if (g_ngames > 0) {
-                            toast("CARGANDO: %s", g_games[g_gamesel].name);
-                            if (emu_load_game(g_games[g_gamesel].path) == 0) {
-                                g_emulating = true;
-                                g_detail = false;
-                                g_emu_frames = 0;
-                                g_emu_start_us = now_us();
-                                ps3Log("[EMU] Iniciando emulacion: %s", g_games[g_gamesel].name);
-                            } else {
-                                toast("ERROR CARGANDO XBE");
-                            }
-                        }
-                    } else if (press & (1u << 5)) { /* Circle */
-                        g_game_ui_state = GAME_LIST;
                         cooldown = 12;
                     }
                 }
